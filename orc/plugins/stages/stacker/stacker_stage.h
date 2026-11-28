@@ -438,7 +438,12 @@ class StackedVideoFrameRepresentation : public VideoFrameRepresentationWrapper,
 
   // Adds frame |id| of every source that has it, shifted onto the reference
   // grid, to |meter|; false when fewer than two sources could be added.
-  bool add_noise_probe(PairNoiseMeter& meter, FrameID id) const;
+  // With |unmatched|, the same frames are also added to it as they were
+  // before their chroma was matched to the inputs' burst, and
+  // |*chroma_matched| is set when any source's chroma was scaled.
+  bool add_noise_probe(PairNoiseMeter& meter, FrameID id,
+                       PairNoiseMeter* unmatched = nullptr,
+                       bool* chroma_matched = nullptr) const;
 
   // Each source's pressing group and family (group_by_pressing(),
   // group_into_families()), decided once from frames spread across the whole

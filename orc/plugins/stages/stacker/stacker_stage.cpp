@@ -1778,8 +1778,9 @@ StackedVideoFrameRepresentation::segment_noise(size_t segment) const {
                             [&] { return measure_segment_noise(segment); });
 }
 
-bool StackedVideoFrameRepresentation::add_noise_probe(PairNoiseMeter& meter,
-                                                      FrameID id) const {
+bool StackedVideoFrameRepresentation::add_noise_probe(
+    PairNoiseMeter& meter, FrameID id, PairNoiseMeter* unmatched,
+    bool* chroma_matched) const {
   const size_t n = sources_.size();
   if (!source_) return false;
 
@@ -1835,9 +1836,17 @@ bool StackedVideoFrameRepresentation::add_noise_probe(PairNoiseMeter& meter,
 
   // Chroma that the stack will match to the inputs' burst is matched here
   // too, or the mismatch is measured as the input's noise.
+  if (unmatched && match_chroma) {
+    unmatched->add_frame(frame_planes, frame_masks, system, nominal_width,
+                         height);
+  }
   const std::optional<double> burst = StackerStage::burst_reference(amplitudes);
   for (size_t i = 0; i < n; ++i) {
     if (!frame_planes[i]) continue;
+    if (chroma_matched &&
+        StackerStage::chroma_gain(amplitudes[i], burst) != 1.0) {
+      *chroma_matched = true;
+    }
     StackerStage::match_chroma_gain(planes[i], amplitudes[i], burst, id, i);
   }
   meter.add_frame(frame_planes, frame_masks, system, nominal_width, height);
@@ -1992,6 +2001,8 @@ StackedVideoFrameRepresentation::measure_segment_noise(size_t segment) const {
       segment_first + static_cast<FrameID>(segment_length) - 1;
 
   PairNoiseMeter meter(n);
+  PairNoiseMeter unmatched(n);
+  bool chroma_matched = false;
   size_t frames_used = 0;
 
   // Probe the same spread of the segment as the grid measurement.
@@ -2000,7 +2011,9 @@ StackedVideoFrameRepresentation::measure_segment_noise(size_t segment) const {
     const FrameID id =
         segment_first + static_cast<FrameID>((segment_length * k) /
                                              (kAlignProbeCandidates + 1));
-    if (add_noise_probe(meter, id)) ++frames_used;
+    if (add_noise_probe(meter, id, &unmatched, &chroma_matched)) {
+      ++frames_used;
+    }
   }
 
   const std::vector<std::optional<double>> pair_variance =
@@ -2024,7 +2037,36 @@ StackedVideoFrameRepresentation::measure_segment_noise(size_t segment) const {
 
   // A model that does not explain the pair variances it was fitted to cannot
   // be trusted to weight the inputs: stack them equally instead.
-  const PressingFitCheck check = check_pressing_fit(n, pair_variance, measured);
+  PressingFitCheck check = check_pressing_fit(n, pair_variance, measured);
+
+  // The chroma gain match scales a source's subcarrier by its gain g, but
+  // its filter scales the band above the subcarrier by up to 1 + 4(g − 1):
+  // 0.56 of a matched source's noise over 5.5–9 MHz at g = 0.86.  That
+  // source then carries its pressing's noise at a lower scale than the
+  // others there, which no pressing model explains.  Where the model fails
+  // on the matched sources and some source was matched, it is fitted to the
+  // same frames as captured, and used if it explains them.
+  if (!check.trusted && chroma_matched) {
+    const std::vector<std::optional<double>> unmatched_variance =
+        unmatched.pair_variances();
+    std::vector<std::optional<SourceNoise>> captured =
+        fit_pressing_noise(n, unmatched_variance, found.groups, found.families);
+    const PressingFitCheck captured_check =
+        check_pressing_fit(n, unmatched_variance, captured);
+    ORC_LOG_DEBUG(
+        "StackerStage: frames {}-{}: with chroma matched the noise model "
+        "misfits by {:.0f}%; as captured, pair variances {}, it misfits by "
+        "{:.0f}%{}",
+        segment_first, segment_last,
+        100.0 * (std::exp(check.worst_misfit) - 1.0),
+        describe_pair_variances(n, unmatched_variance),
+        100.0 * (std::exp(captured_check.worst_misfit) - 1.0),
+        captured_check.trusted ? "; weighting by it" : "");
+    if (captured_check.trusted) {
+      measured = std::move(captured);
+      check = captured_check;
+    }
+  }
   if (!check.trusted) measured = equal_weight_noise(n, pair_variance, measured);
 
   const std::lock_guard<std::mutex> logged(logged_mutex_);

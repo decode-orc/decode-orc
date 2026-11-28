@@ -3019,4 +3019,81 @@ TEST(StackerStageTest, ColourField_SecamKeepsInputsOfOneSequenceFrame) {
   }
 }
 
+namespace {
+
+// A 64-frame source of a flat grey picture with a colour burst of amplitude
+// |burst| (the subcarrier on samples 98-137 of every line), carrying noise
+// |pressing_sigma| shared by every source built with the same
+// |pressing_seed| and noise |own_sigma| of its own, both drawn afresh on each
+// frame the noise measurement probes.
+std::shared_ptr<FakeSyntheticPalSource> bursted_source(double pressing_sigma,
+                                                       uint64_t pressing_seed,
+                                                       double own_sigma,
+                                                       uint64_t own_seed,
+                                                       int burst) {
+  std::vector<std::pair<size_t, Picture>> spans;
+  for (size_t first : {0u, 14u, 21u, 28u}) {
+    const uint64_t pressing = pressing_seed * 1000 + first;
+    const uint64_t own = own_seed * 100 + first;
+    spans.emplace_back(first, [=](size_t line, int64_t n) {
+      static constexpr int kPhase[4] = {0, 1, 0, -1};
+      const double subcarrier = n >= 98 && n < 138 ? burst * kPhase[n % 4] : 0;
+      const double value = 300.0 + subcarrier +
+                           gaussian(pressing_sigma, pressing, line, n) +
+                           gaussian(own_sigma, own, line, n);
+      return static_cast<sample_type>(
+          std::clamp(std::lround(value), 0L, 1023L));
+    });
+  }
+  return std::make_shared<FakeSyntheticPalSource>(64, std::move(spans));
+}
+
+}  // namespace
+
+// Three pressings of three discs, two and one, with one disc of each of the
+// first two carrying a burst 30 % above the rest.  The chroma gain match
+// scales those two down, and its filter scales the band above the
+// subcarrier further still, so each carries its pressing's noise at a lower
+// scale than its pressing partners, which no pressing model explains: the
+// weights fell back to equal, a sixth each.  The model fitted to the same
+// frames as captured explains them, and weights each pressing about
+// equally, as for discs that need no match: the lone disc of the third
+// pressing takes about a third.
+TEST(StackerStageTest, Noise_ChromaMatchedInputsAreWeightedAsCaptured) {
+  auto pressings = [](int lifted) {
+    return std::vector<std::shared_ptr<const orc::VideoFrameRepresentation>>{
+        bursted_source(12.0, 1, 2.0, 1, 100),
+        bursted_source(12.0, 1, 2.0, 2, 100),
+        bursted_source(12.0, 1, 2.0, 3, lifted),
+        bursted_source(12.0, 2, 2.0, 4, 100),
+        bursted_source(12.0, 2, 2.0, 5, lifted),
+        bursted_source(12.0, 3, 2.0, 6, 100)};
+  };
+  auto shares = [](const std::vector<orc::PressingNoise>& noise) {
+    double total = 0.0;
+    for (const auto& s : noise) total += s.weight;
+    std::vector<double> out;
+    for (const auto& s : noise) out.push_back(s.weight / total);
+    return out;
+  };
+
+  orc::StackerStage plain;
+  auto unlifted = stack_of(plain, pressings(100));
+  ASSERT_NE(unlifted, nullptr);
+  const auto expected = shares(unlifted->noise_model(orc::FrameID{10}));
+
+  orc::StackerStage stage;
+  auto stacked = stack_of(stage, pressings(130));
+  ASSERT_NE(stacked, nullptr);
+  const auto measured = stacked->noise_model(orc::FrameID{10});
+  ASSERT_EQ(measured.size(), 6u);
+  const auto weights = shares(measured);
+  for (size_t i = 0; i < weights.size(); ++i) {
+    EXPECT_NEAR(weights[i], expected[i], 0.03) << "input " << i;
+  }
+  // Each pressing counts about once.
+  EXPECT_NEAR(weights[0] + weights[1] + weights[2], 1.0 / 3.0, 0.05);
+  EXPECT_NEAR(weights[5], 1.0 / 3.0, 0.05);
+}
+
 }  // namespace orc_unit_test
