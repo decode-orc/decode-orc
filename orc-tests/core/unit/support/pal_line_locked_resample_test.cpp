@@ -238,6 +238,43 @@ TEST(PalLineLockedResampleTest, LineLockedSpan_InvertsLatticeSpanOutward) {
   EXPECT_EQ(s.last, 0);
 }
 
+// A region moved onto the lattice (rounded outward) and back with
+// line_locked_span_within() (rounded inward) is the region it was, so a
+// dropout keeps its size however many times a TBC file is read and written.
+// (Checked exhaustively for every start sample of both fields with runs of 1
+// and 3 samples; a spread of starts and lengths here.)
+TEST(PalLineLockedResampleTest,
+     LineLockedSpanWithin_ReturnsWhatLatticeSpanMoved) {
+  for (int field : {1, 2}) {
+    const auto samples =
+        static_cast<int64_t>(pll::line_locked_field_samples(field));
+    for (int64_t m = 0; m + 40 < samples; m += 97) {
+      for (int64_t length : {1, 2, 3, 7, 40}) {
+        const auto lat = pll::lattice_span(field, m, m + length - 1);
+        const auto back =
+            pll::line_locked_span_within(field, lat.first, lat.last);
+        ASSERT_EQ(back.first, m) << "field " << field << " length " << length;
+        ASSERT_EQ(back.last, m + length - 1)
+            << "field " << field << " length " << length;
+      }
+    }
+  }
+}
+
+// A lattice run too short to hold a line-locked sample keeps the one nearest
+// its centre: a dropout is never emptied.
+TEST(PalLineLockedResampleTest, LineLockedSpanWithin_NeverEmptiesARun) {
+  for (int field : {1, 2}) {
+    for (int64_t j = 0; j < 3 * kLine; j += 13) {
+      const auto s = pll::line_locked_span_within(field, j, j);
+      EXPECT_EQ(s.first, s.last);
+      EXPECT_NEAR(static_cast<double>(s.first),
+                  pll::line_locked_position(field, static_cast<double>(j)),
+                  0.5 + 1e-9);
+    }
+  }
+}
+
 // 0H of field row r sits 4r/625 sample (field 1) or (4r + 2)/625 sample
 // (field 2) after the row's stored start, relative to field 1 row 0.
 TEST(PalLineLockedResampleTest, Row0hOffset_IsTheExactRational) {

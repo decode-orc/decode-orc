@@ -233,6 +233,39 @@ inline SampleSpan line_locked_span(int field, int64_t first, int64_t last) {
   return s;
 }
 
+// The line-locked samples that lie within lattice samples [first, last] (both
+// inclusive) of |field|: the ceiling of the first position and the floor of
+// the last.  lattice_span() already rounded a region outward when it moved it
+// onto the lattice, so rounding back outward again widened every round trip
+// by a sample at each end; rounding back inward returns the region it came
+// from.  A region too short to hold a line-locked sample (a single lattice
+// sample can fall between two) keeps the one nearest its centre, so a run is
+// never emptied.  Clamped to the field.
+inline SampleSpan line_locked_span_within(int field, int64_t first,
+                                          int64_t last) {
+  const int64_t max_m =
+      static_cast<int64_t>(line_locked_field_samples(field)) - 1;
+  SampleSpan s;
+  s.first = detail::ceil_div(detail::line_locked_numerator(field, first),
+                             kLatticeSamplesPerFrame);
+  s.last = detail::floor_div(detail::line_locked_numerator(field, last),
+                             kLatticeSamplesPerFrame);
+  if (s.last < s.first) {
+    const int64_t centre =
+        detail::floor_div(detail::line_locked_numerator(field, first) +
+                              detail::line_locked_numerator(field, last) +
+                              kLatticeSamplesPerFrame,
+                          2 * kLatticeSamplesPerFrame);
+    s.first = centre;
+    s.last = centre;
+  }
+  if (s.first < 0) s.first = 0;
+  if (s.last > max_m) s.last = max_m;
+  if (s.first > max_m) s.first = max_m;
+  if (s.last < 0) s.last = 0;
+  return s;
+}
+
 // ---------------------------------------------------------------------------
 // Resampling
 // ---------------------------------------------------------------------------
