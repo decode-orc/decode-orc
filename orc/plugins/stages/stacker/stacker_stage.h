@@ -438,7 +438,12 @@ class StackedVideoFrameRepresentation : public VideoFrameRepresentationWrapper,
 
   // Adds frame |id| of every source that has it, shifted onto the reference
   // grid, to |meter|; false when fewer than two sources could be added.
-  bool add_noise_probe(PairNoiseMeter& meter, FrameID id) const;
+  // With |unmatched|, the same frames are also added to it as they were
+  // before their chroma was matched to the inputs' burst, and
+  // |*chroma_matched| is set when any source's chroma was scaled.
+  bool add_noise_probe(PairNoiseMeter& meter, FrameID id,
+                       PairNoiseMeter* unmatched = nullptr,
+                       bool* chroma_matched = nullptr) const;
 
   // Each source's pressing group and family (group_by_pressing(),
   // group_into_families()), decided once from frames spread across the whole
@@ -458,9 +463,11 @@ class StackedVideoFrameRepresentation : public VideoFrameRepresentationWrapper,
   mutable SegmentMeasurements<std::vector<std::optional<SourceNoise>>>
       segment_noise_;
   // The noise last reported per source, so a log line marks a real change
-  // (under logged_mutex_, as is last_fit_trusted_).
+  // (under logged_mutex_, as are last_fit_trusted_ and
+  // last_fit_as_captured_).
   mutable std::vector<double> last_logged_noise_;
   mutable bool last_fit_trusted_ = true;
+  mutable bool last_fit_as_captured_ = false;
 
   // The reference source for audio metadata: the first source carrying audio
   // (nullptr when none does).
