@@ -1948,6 +1948,7 @@ TEST(StackerStageTest, Report_WeightsRecordCarriesTheDocumentedKeys) {
   EXPECT_NEAR(shares, 100.0, 0.2);
   EXPECT_TRUE(record["fitTrusted"].as<bool>());
   EXPECT_FALSE(record["fellBackToMean"].as<bool>());
+  EXPECT_FALSE(record["fittedAsCaptured"].as<bool>());
   EXPECT_LE(record["weightedSigma"].as<double>(),
             record["equalSigma"].as<double>());
   EXPECT_LT(record["weightedSigma"].as<double>(),
@@ -3058,7 +3059,8 @@ std::shared_ptr<FakeSyntheticPalSource> bursted_source(double pressing_sigma,
 // weights fell back to equal, a sixth each.  The model fitted to the same
 // frames as captured explains them, and weights each pressing about
 // equally, as for discs that need no match: the lone disc of the third
-// pressing takes about a third.
+// pressing takes about a third.  The weights report record says the fit was
+// made to the frames as captured.
 TEST(StackerStageTest, Noise_ChromaMatchedInputsAreWeightedAsCaptured) {
   auto pressings = [](int lifted) {
     return std::vector<std::shared_ptr<const orc::VideoFrameRepresentation>>{
@@ -3083,9 +3085,15 @@ TEST(StackerStageTest, Noise_ChromaMatchedInputsAreWeightedAsCaptured) {
   const auto expected = shares(unlifted->noise_model(orc::FrameID{10}));
 
   orc::StackerStage stage;
+  LogCapture log;
   auto stacked = stack_of(stage, pressings(130));
   ASSERT_NE(stacked, nullptr);
   const auto measured = stacked->noise_model(orc::FrameID{10});
+  const auto records = log.reports("weights");
+  ASSERT_EQ(records.size(), 1u);
+  EXPECT_TRUE(records[0]["fitTrusted"].as<bool>());
+  EXPECT_FALSE(records[0]["fellBackToMean"].as<bool>());
+  EXPECT_TRUE(records[0]["fittedAsCaptured"].as<bool>());
   ASSERT_EQ(measured.size(), 6u);
   const auto weights = shares(measured);
   for (size_t i = 0; i < weights.size(); ++i) {

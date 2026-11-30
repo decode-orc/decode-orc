@@ -275,12 +275,14 @@ std::string describe_fit_check(const PressingFitCheck& check) {
 // The keys of a weights report record after its frames: each input's σ,
 // share of the weight, stamper group and family (σ null for an input not
 // measured), whether the fit was trusted, whether the inputs are therefore
-// stacked with equal weights, the model's predicted stack σ, and how well it
-// fitted: the worst pair and its misfit, the rms misfit and the pairs
-// compared, which say why a block was not trusted.
+// stacked with equal weights, whether the model was fitted to the frames as
+// captured because it did not explain them with chroma matched, the model's
+// predicted stack σ, and how well it fitted: the worst pair and its misfit,
+// the rms misfit and the pairs compared, which say why a block was not
+// trusted.
 std::string describe_weights_record(
     const std::vector<std::optional<PressingNoise>>& measured,
-    const PressingFitCheck& check) {
+    const PressingFitCheck& check, bool fitted_as_captured) {
   double weight_total = 0.0;
   for (const auto& noise : measured) {
     if (noise) weight_total += noise->weight;
@@ -299,13 +301,14 @@ std::string describe_weights_record(
   }
   return fmt::format(
       ",\"inputs\":[{}],\"fitTrusted\":{},\"fellBackToMean\":{},"
-      "\"weightedSigma\":{:.2f},\"equalSigma\":{:.2f},"
+      "\"fittedAsCaptured\":{},\"weightedSigma\":{:.2f},\"equalSigma\":{:.2f},"
       "\"bestSingleSigma\":{:.2f},\"worstPair\":[{},{}],"
       "\"worstMisfitPercent\":{:.1f},\"rmsMisfitPercent\":{:.1f},"
       "\"quietestSigmaRatio\":{:.2f},\"pairs\":{}",
-      inputs, check.trusted, !check.trusted, check.weighted_sigma,
-      check.equal_sigma, check.best_single_sigma, check.worst_i + 1,
-      check.worst_j + 1, 100.0 * (std::exp(check.worst_misfit) - 1.0),
+      inputs, check.trusted, !check.trusted, fitted_as_captured,
+      check.weighted_sigma, check.equal_sigma, check.best_single_sigma,
+      check.worst_i + 1, check.worst_j + 1,
+      100.0 * (std::exp(check.worst_misfit) - 1.0),
       100.0 * (std::exp(check.rms_misfit) - 1.0), check.quietest_ratio,
       check.pairs);
 }
@@ -1834,12 +1837,15 @@ bool StackedVideoFrameRepresentation::add_noise_probe(
   }
   if (valid < 2) return false;
 
-  // Chroma that the stack will match to the inputs' burst is matched here
-  // too, or the mismatch is measured as the input's noise.
+  // The frames as captured, for the fit that measure_segment_noise() falls
+  // back to when the model does not explain them with chroma matched.
   if (unmatched && match_chroma) {
     unmatched->add_frame(frame_planes, frame_masks, system, nominal_width,
                          height);
   }
+
+  // Chroma that the stack will match to the inputs' burst is matched here
+  // too, or the mismatch is measured as the input's noise.
   const std::optional<double> burst = StackerStage::burst_reference(amplitudes);
   for (size_t i = 0; i < n; ++i) {
     if (!frame_planes[i]) continue;
@@ -2038,6 +2044,7 @@ StackedVideoFrameRepresentation::measure_segment_noise(size_t segment) const {
   // A model that does not explain the pair variances it was fitted to cannot
   // be trusted to weight the inputs: stack them equally instead.
   PressingFitCheck check = check_pressing_fit(n, pair_variance, measured);
+  bool fitted_as_captured = false;
 
   // The chroma gain match scales a source's subcarrier by its gain g, but
   // its filter scales the band above the subcarrier by up to 1 + 4(g − 1):
@@ -2065,6 +2072,7 @@ StackedVideoFrameRepresentation::measure_segment_noise(size_t segment) const {
     if (captured_check.trusted) {
       measured = std::move(captured);
       check = captured_check;
+      fitted_as_captured = true;
     }
   }
   if (!check.trusted) measured = equal_weight_noise(n, pair_variance, measured);
@@ -2098,15 +2106,17 @@ StackedVideoFrameRepresentation::measure_segment_noise(size_t segment) const {
       "StackerStage: frames {}-{}: input noise σ in codes (share of the "
       "weight) {}; {}",
       segment_first, segment_last, summary, prediction);
-  if (changed || check.trusted != last_fit_trusted_) {
+  if (changed || check.trusted != last_fit_trusted_ ||
+      fitted_as_captured != last_fit_as_captured_) {
     last_logged_noise_.assign(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
       const std::optional<SourceNoise> noise = measured[i];
       last_logged_noise_[i] = noise ? noise->sigma : 0.0;
     }
     last_fit_trusted_ = check.trusted;
+    last_fit_as_captured_ = fitted_as_captured;
     log_report("weights", segment_first, segment_last,
-               describe_weights_record(measured, check));
+               describe_weights_record(measured, check, fitted_as_captured));
     if (!check.trusted && check.worst_misfit > kMaxPressingMisfit) {
       ORC_LOG_WARN(
           "StackerStage: frames {}-{}: the noise model does not explain the "

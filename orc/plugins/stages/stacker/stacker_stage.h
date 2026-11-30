@@ -463,9 +463,11 @@ class StackedVideoFrameRepresentation : public VideoFrameRepresentationWrapper,
   mutable SegmentMeasurements<std::vector<std::optional<SourceNoise>>>
       segment_noise_;
   // The noise last reported per source, so a log line marks a real change
-  // (under logged_mutex_, as is last_fit_trusted_).
+  // (under logged_mutex_, as are last_fit_trusted_ and
+  // last_fit_as_captured_).
   mutable std::vector<double> last_logged_noise_;
   mutable bool last_fit_trusted_ = true;
+  mutable bool last_fit_as_captured_ = false;
 
   // The reference source for audio metadata: the first source carrying audio
   // (nullptr when none does).
