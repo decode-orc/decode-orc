@@ -260,18 +260,33 @@ bool FieldImage::dropped(int r, int a, int b) const {
 void mark_dropouts(const std::vector<std::pair<uint64_t, uint32_t>>& runs,
                    size_t samples_per_line, size_t first_line,
                    FieldImage& field) {
+  if (samples_per_line == 0) return;
   for (const auto& [start, count] : runs) {
-    const auto [line, sample] = frame_flat_offset_to_line_sample(
-        VideoSystem::PAL, samples_per_line, start);
-    if (line < first_line || line >= first_line + field.rows) continue;
-    if (field.dropout.empty()) {
-      field.dropout.assign(static_cast<size_t>(field.rows) * field.width, 0);
-    }
-    uint8_t* m = field.dropout.data() +
-                 (line - first_line) * static_cast<size_t>(field.width);
-    for (size_t i = sample; i < std::min<size_t>(sample + count, field.width);
-         ++i) {
-      m[i] = 1;
+    // a run is frame-flat and may carry on past the end of its line: split it
+    // at each line end, as Dropout Correction does
+    uint64_t offset = start;
+    uint64_t remaining = count;
+    while (remaining > 0) {
+      const auto [line, sample] = frame_flat_offset_to_line_sample(
+          VideoSystem::PAL, samples_per_line, offset);
+      const size_t line_len =
+          frame_line_sample_count(VideoSystem::PAL, samples_per_line, line);
+      if (sample >= line_len || line >= first_line + field.rows) break;
+      const uint64_t here = std::min<uint64_t>(
+          remaining, static_cast<uint64_t>(line_len - sample));
+      if (line >= first_line && line < first_line + field.rows) {
+        if (field.dropout.empty()) {
+          field.dropout.assign(static_cast<size_t>(field.rows) * field.width,
+                               0);
+        }
+        uint8_t* m = field.dropout.data() +
+                     (line - first_line) * static_cast<size_t>(field.width);
+        const size_t stop =
+            std::min<size_t>(sample + here, static_cast<size_t>(field.width));
+        for (size_t i = sample; i < stop; ++i) m[i] = 1;
+      }
+      offset += here;
+      remaining -= here;
     }
   }
 }
@@ -459,7 +474,7 @@ Features measured_features(const FieldImage& f, const std::vector<Event>& e) {
         }
         double ca, cb;
         if (pair) {
-          const int m = static_cast<int>(0.5 * (c + cl) + 0.5);
+          const int m = static_cast<int>(std::lround(0.5 * (c + cl)));
           ca = minimum_at(ya.data(), m);
           cb = minimum_at(yb.data(), m);
         } else {

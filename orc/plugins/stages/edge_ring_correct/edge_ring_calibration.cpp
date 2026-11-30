@@ -13,6 +13,8 @@
 #include <orc/stage/cvbs_signal_constants.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <numeric>
 
 namespace orc {
@@ -33,8 +35,9 @@ std::optional<FrameFields> read_frame(const VideoFrameRepresentation& source,
   if (!desc || desc->system != VideoSystem::PAL) return std::nullopt;
   const auto frame = source.get_frame_copy(id);
   const size_t spl = desc->samples_per_line_nominal;
-  if (frame.size() < desc->height * spl || desc->height < 2)
+  if (frame.size() < desc->height * spl || desc->height < 2) {
     return std::nullopt;
+  }
   const size_t f1 = std::min(field1_lines(VideoSystem::PAL), desc->height);
   FrameFields out{
       edge_ring::field_image(frame.data(), spl, 0, f1, black, white),
@@ -51,7 +54,7 @@ std::optional<FrameFields> read_frame(const VideoFrameRepresentation& source,
 
 // The frames of one third of [first, end) to read.
 std::vector<int64_t> pick_frames(const VideoFrameRepresentation& source,
-                                 FrameID base, int64_t first, int64_t end,
+                                 int64_t base, int64_t first, int64_t end,
                                  int third, const EdgeRingCalibrationOptions& o,
                                  double black, double white) {
   std::vector<int64_t> probes;
@@ -65,11 +68,13 @@ std::vector<int64_t> pick_frames(const VideoFrameRepresentation& source,
   }
   std::vector<double> score(strided.size(), 0.0);
   for (size_t k = 0; k < strided.size(); ++k) {
-    const auto fields = read_frame(source, base + strided[k], black, white);
+    const auto fields = read_frame(
+        source, static_cast<FrameID>(base + strided[k]), black, white);
     if (!fields) continue;
     const auto feats = edge_ring::measured_features(
         fields->first, edge_ring::find_events(fields->first));
-    score[k] = feats.steps.size() + 0.5 * feats.lines.size();
+    score[k] = static_cast<double>(feats.steps.size()) +
+               0.5 * static_cast<double>(feats.lines.size());
   }
   std::vector<size_t> order(strided.size());
   std::iota(order.begin(), order.end(), 0);
@@ -80,8 +85,8 @@ std::vector<int64_t> pick_frames(const VideoFrameRepresentation& source,
     if (score[k] <= 0 || picked.size() >= o.frames_per_third) break;
     const bool spaced =
         std::all_of(picked.begin(), picked.end(), [&](int64_t p) {
-          return std::llabs(p - strided[k]) >=
-                 static_cast<long long>(o.min_spacing);
+          return std::abs(p - strided[k]) >=
+                 static_cast<int64_t>(o.min_spacing);
         });
     if (spaced) picked.push_back(strided[k]);
   }
@@ -174,9 +179,9 @@ EdgeRingCalibration calibrate_edge_ring(
   }
   const double black = params->black_level, white = params->white_level;
   const int64_t count = static_cast<int64_t>(source.frame_count());
-  const FrameID base = source.frame_range().first;
-  const int64_t nw =
-      std::max<int64_t>(1, count / std::max<int64_t>(1, o.window_frames));
+  const auto base = static_cast<int64_t>(source.frame_range().first);
+  const int64_t nw = std::max<int64_t>(
+      1, count / std::max<int64_t>(1, static_cast<int64_t>(o.window_frames)));
   std::vector<edge_ring::WindowCorrection> accepted;
   auto window_of = [&](int64_t k) {
     return std::pair<int64_t, int64_t>{k * count / nw, (k + 1) * count / nw};
@@ -188,7 +193,8 @@ EdgeRingCalibration calibrate_edge_ring(
     if (third == 0) opts.frames_per_third = o.fit_frames;
     for (int64_t f :
          pick_frames(source, base, first, end, third, opts, black, white)) {
-      auto pair = read_frame(source, base + f, black, white);
+      auto pair =
+          read_frame(source, static_cast<FrameID>(base + f), black, white);
       if (!pair) continue;
       fields.push_back(std::move(pair->first));
       fields.push_back(std::move(pair->second));

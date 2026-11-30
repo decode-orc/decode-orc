@@ -133,10 +133,13 @@ EdgeRingCorrectStage::get_parameter_descriptors(
   return {
       ParameterDescriptor{
           "ring_track", "Ring track",
-          "The certified corrections along the source, one per window of "
-          "frames, separated by \";\": "
-          "\"first-end:f|w:rise_gain,fall_gain,line_gain:rise:fall:line\", "
-          "the last three the templates (comma lists, 1e-5 of the step). "
+          "The certified corrections along the source, items separated by "
+          "\";\": first \"levels:\" and the source's rising templates (2 "
+          "classes x 15 level bins, \"/\" between), then one item per window "
+          "of frames, \"first-end:f|w:rise,fall,line,fill:kappa_rise,"
+          "kappa_fall:fall:line\" (the four gains, the two step ratios and the "
+          "falling and line templates; templates are comma lists in 1e-5 of "
+          "the step). "
           "Set it with the Edge Ring Calibration tool, which ties the windows "
           "to the frame numbers of this input and keeps only windows whose "
           "correction it certified. A frame in no window passes through "

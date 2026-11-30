@@ -28,7 +28,7 @@ constexpr int kMinSteps = 30;
 constexpr int kMinLines = 40;
 
 std::vector<double> gaussian_kernel(double sigma) {
-  const int radius = static_cast<int>(4.0 * sigma + 0.5);
+  const int radius = static_cast<int>(std::lround(4.0 * sigma));
   std::vector<double> k(2 * radius + 1);
   double s = 0.0;
   for (int i = -radius; i <= radius; ++i) {
@@ -57,8 +57,9 @@ FieldImage blur(const FieldImage& f, double sigma_y, double sigma_x) {
     double* o = a.row(r);
     for (int i = 0; i < f.width; ++i) {
       double s = 0.0;
-      for (int k = -rx; k <= rx; ++k)
+      for (int k = -rx; k <= rx; ++k) {
         s += kx[k + rx] * x[mirror(i + k, f.width)];
+      }
       o[i] = s;
     }
   }
@@ -70,8 +71,9 @@ FieldImage blur(const FieldImage& f, double sigma_y, double sigma_x) {
     double* o = b.row(r);
     for (int i = 0; i < f.width; ++i) {
       double s = 0.0;
-      for (int k = -ry; k <= ry; ++k)
+      for (int k = -ry; k <= ry; ++k) {
         s += ky[k + ry] * a.row(mirror(r + k, f.rows))[i];
+      }
       o[i] = s;
     }
   }
@@ -95,9 +97,9 @@ double percentile(std::vector<double> v, double q) {
           v.end());
   if (v.empty()) return kNaN;
   std::sort(v.begin(), v.end());
-  const double pos = q / 100.0 * (v.size() - 1);
+  const double pos = q / 100.0 * static_cast<double>(v.size() - 1);
   const size_t i = static_cast<size_t>(std::floor(pos));
-  const double f = pos - i;
+  const double f = pos - static_cast<double>(i);
   return i + 1 < v.size() ? v[i] * (1.0 - f) + v[i + 1] * f : v[i];
 }
 
@@ -389,8 +391,9 @@ Certificate certify(const std::vector<CertifyField>& fields,
   if (window.gains.fall != 0 && !measurable_fall) {
     cert.reasons.push_back("falling steps not measured");
   }
-  if (window.gains.line != 0 && !measurable_line)
+  if (window.gains.line != 0 && !measurable_line) {
     cert.reasons.push_back("thin lines not measured");
+  }
   if (window.gains.line != 0 && c.line_art_frames < kMinLineArtFrames) {
     cert.reasons.push_back("too few line-art frames for the line term");
   }
@@ -407,11 +410,13 @@ Certificate certify(const std::vector<CertifyField>& fields,
     any = true;
     if (m.high > kEdgeBand) cert.reasons.push_back(n + " may be worse");
   }
-  if (c.measures.at("noise_db").high > kNoiseBandDb)
+  if (c.measures.at("noise_db").high > kNoiseBandDb) {
     cert.reasons.push_back("noise may be higher");
+  }
   const auto& lv = c.measures.at("level");
-  if (std::max(-lv.low, lv.high) > kLevelBand)
+  if (std::max(-lv.low, lv.high) > kLevelBand) {
     cert.reasons.push_back("levels may change");
+  }
   if (!any) {
     cert.reasons.push_back("nothing measurable");
   } else if (!(c.gain_bound < -kMinGain)) {

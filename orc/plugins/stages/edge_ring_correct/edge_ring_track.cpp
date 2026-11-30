@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <sstream>
 
@@ -36,10 +37,10 @@ std::vector<std::string> split(const std::string& s, char sep) {
   return out;
 }
 
-bool parse_int(const std::string& s, long long& v) {
+bool parse_int(const std::string& s, int64_t& v) {
   if (s.empty()) return false;
   char* end = nullptr;
-  v = std::strtoll(s.c_str(), &end, 10);
+  v = static_cast<int64_t>(std::strtoll(s.c_str(), &end, 10));
   return end && *end == '\0';
 }
 
@@ -55,7 +56,7 @@ bool parse_table(const std::string& s, std::array<double, N>& t) {
   const auto parts = split(s, ',');
   if (parts.size() != N) return false;
   for (size_t j = 0; j < N; ++j) {
-    long long v = 0;
+    int64_t v = 0;
     if (!parse_int(parts[j], v)) return false;
     t[j] = static_cast<double>(v) * kTableUnit;
   }
@@ -66,19 +67,20 @@ template <size_t N>
 void write_table(std::ostringstream& o, const std::array<double, N>& t) {
   for (size_t j = 0; j < N; ++j) {
     if (j) o << ',';
-    o << static_cast<long long>(std::llround(t[j] / kTableUnit));
+    o << static_cast<int64_t>(std::llround(t[j] / kTableUnit));
   }
 }
 
 template <size_t N>
 void quantise(std::array<double, N>& t) {
-  for (auto& v : t)
+  for (auto& v : t) {
     v = static_cast<double>(std::llround(v / kTableUnit)) * kTableUnit;
+  }
 }
 
 std::string gain_text(double g) {
   std::ostringstream o;
-  o << std::llround(g * 1000.0) / 1000.0;
+  o << static_cast<double>(std::llround(g * 1000.0)) / 1000.0;
   return o.str();
 }
 
@@ -132,14 +134,16 @@ std::optional<RingTrack> RingTrack::from_windows(
     w.levels = levels;
     for (double* g :
          {&w.gains.rise, &w.gains.fall, &w.gains.line, &w.gains.fill}) {
-      *g = std::llround(*g * 1000.0) / 1000.0;
+      *g = static_cast<double>(std::llround(*g * 1000.0)) / 1000.0;
     }
     if (!(w.kappa_rise >= 0.5 && w.kappa_rise <= 2.0 && w.kappa_fall >= 0.5 &&
           w.kappa_fall <= 2.0)) {
       return std::nullopt;
     }
-    w.kappa_rise = std::llround(w.kappa_rise * 1000.0) / 1000.0;
-    w.kappa_fall = std::llround(w.kappa_fall * 1000.0) / 1000.0;
+    w.kappa_rise =
+        static_cast<double>(std::llround(w.kappa_rise * 1000.0)) / 1000.0;
+    w.kappa_fall =
+        static_cast<double>(std::llround(w.kappa_fall * 1000.0)) / 1000.0;
   }
   RingTrack t;
   t.windows_ = std::move(windows);
@@ -162,13 +166,15 @@ std::optional<RingTrack> RingTrack::parse(const std::string& raw) {
     if (f.size() == 2 && f[0] == "levels") {
       // the rising templates: class 0 bins then class 1 bins, "/" between
       const auto tables = split(f[1], '/');
-      if (levels || tables.size() != kRiseClasses * kLevelBins) {
+      if (levels ||
+          tables.size() != static_cast<size_t>(kRiseClasses) * kLevelBins) {
         return std::nullopt;
       }
       levels = std::make_shared<LevelTables>();
       for (int c = 0; c < kRiseClasses; ++c) {
         for (int b = 0; b < kLevelBins; ++b) {
-          if (!parse_table(tables[c * kLevelBins + b], (*levels)[c][b])) {
+          if (!parse_table(tables[static_cast<size_t>(c) * kLevelBins + b],
+                           (*levels)[c][b])) {
             return std::nullopt;
           }
         }
@@ -178,7 +184,7 @@ std::optional<RingTrack> RingTrack::parse(const std::string& raw) {
     if (f.size() != 6) return std::nullopt;
     WindowCorrection w;
     const auto range = split(f[0], '-');
-    long long a = 0, b = 0;
+    int64_t a = 0, b = 0;
     if (range.size() != 2 || !parse_int(range[0], a) ||
         !parse_int(range[1], b)) {
       return std::nullopt;

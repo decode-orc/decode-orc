@@ -96,7 +96,7 @@ struct Certificate {
   Comparison comparison;
 };
 
-// Bands: 0.1 % of the step on every edge measure (all eight), 0.05 dB on the
+// Bands: 0.1 % of the step on every edge measure (all eleven), 0.05 dB on the
 // noise, 0.1 IRE on the level; and a certain gain of at least 0.5 % of the step
 // on the summed edge measures (smaller gains are within the measures' own
 // interpolation bias on clean pictures).

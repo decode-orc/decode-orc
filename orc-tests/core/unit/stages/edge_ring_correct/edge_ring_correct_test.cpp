@@ -2,9 +2,10 @@
  * File:        edge_ring_correct_test.cpp
  * Module:      orc-core-tests
  * Purpose:     Unit tests for EdgeRingCorrectStage: the ring track's text
- *              form, the ring and halo removed from synthetic pictures, the
- *              certificate refusing a correction that does not help, and
- *              untouched frames passed bit-identical
+ *              form, the ring and halo removed from synthetic pictures, colour
+ *              edges and dropouts, the certificate refusing a correction that
+ *              does not help, untouched frames passed bit-identical, and the
+ *              Edge Ring Calibration tool's report
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  * SPDX-FileCopyrightText: 2026 decode-orc contributors
@@ -14,6 +15,7 @@
 #include <orc/stage/artifact.h>
 #include <orc/stage/cvbs_signal_constants.h>
 #include <orc/stage/observation/observation_context.h>
+#include <orc/stage/tooling/stage_analysis_tool.h>
 #include <orc/stage/video_frame_representation.h>
 #include <orc/support/frame_line_util.h>
 
@@ -23,10 +25,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "../../../../orc/plugins/stages/edge_ring_correct/edge_ring.h"
 #include "../../../../orc/plugins/stages/edge_ring_correct/edge_ring_calibration.h"
+#include "../../../../orc/plugins/stages/edge_ring_correct/edge_ring_calibration_tool.h"
 #include "../../../../orc/plugins/stages/edge_ring_correct/edge_ring_certify.h"
 #include "../../../../orc/plugins/stages/edge_ring_correct/edge_ring_correct_stage.h"
 #include "../../../../orc/plugins/stages/edge_ring_correct/edge_ring_track.h"
@@ -67,9 +72,12 @@ double step(double n, double c, double a, double b) {
 // A black and white picture: on the upper half, bars of white on grey and
 // black (sharp rising and falling steps); on the lower half, thin dark lines
 // on white. Crossings drift by 0.03 samples a line so the fractional
-// positions are all represented. Optionally the ring and halo, and noise.
+// positions are all represented. Optionally the ring and halo, noise, and
+// |chroma|: a subcarrier of that amplitude (of black..white) over the bars,
+// a quarter of the sample rate and inverted two field lines on, as PAL's is,
+// so the vertical comb cancels it.
 std::vector<int16_t> picture(size_t frame, bool ringing, int noise,
-                             double slant = 0.03) {
+                             double slant = 0.03, double chroma = 0.0) {
   std::vector<int16_t> x(
       orc::frame_line_sample_offset(orc::VideoSystem::PAL, kSpl, kHeight),
       kBlack);
@@ -104,6 +112,10 @@ std::vector<int16_t> picture(size_t frame, bool ringing, int noise,
               y += s * ring(d - c);
             }
             y += -1.0 * 0.5 * ring(d - (c0 + 45.0));  // falling: half as much
+          }
+          if (chroma > 0.0) {
+            const double sign = (fl / 2) % 2 ? -1.0 : 1.0;
+            y += sign * chroma * std::sin(0.5 * M_PI * d + 0.4);
           }
         } else {
           const double p =
@@ -195,17 +207,24 @@ orc::edge_ring::ProfileSums sums_of(const std::vector<int16_t>& frame) {
 // asymmetry at +2..+8, per unit step / depth.
 struct Residual {
   double rise = 0.0;
+  double fall = 0.0;
   double line = 0.0;
 };
 Residual residual(const orc::edge_ring::ProfileSums& s) {
   Residual r;
-  int nr = 0, nl = 0;
+  int nr = 0, nf = 0, nl = 0;
   for (int j = 0; j < orc::edge_ring::kStepBins; ++j) {
     const double t =
         -orc::edge_ring::kPre + static_cast<double>(j) / orc::edge_ring::kUp;
-    if (t < 2.0 || t > 8.0 || s.rise_count[j] <= 0) continue;
-    r.rise += std::abs(s.rise_sum[j] / s.rise_count[j]);
-    ++nr;
+    if (t < 2.0 || t > 8.0) continue;
+    if (s.rise_count[j] > 0) {
+      r.rise += std::abs(s.rise_sum[j] / s.rise_count[j]);
+      ++nr;
+    }
+    if (s.fall_count[j] > 0) {
+      r.fall += std::abs(s.fall_sum[j] / s.fall_count[j]);
+      ++nf;
+    }
   }
   for (int j = 0; j < orc::edge_ring::kLineBins; ++j) {
     const double t = static_cast<double>(j) / orc::edge_ring::kUp;
@@ -214,6 +233,7 @@ Residual residual(const orc::edge_ring::ProfileSums& s) {
     ++nl;
   }
   if (nr) r.rise /= nr;
+  if (nf) r.fall /= nf;
   if (nl) r.line /= nl;
   return r;
 }
@@ -309,6 +329,80 @@ TEST(EdgeRingTest, FindsSlantedLinesAsOftenAsVerticalOnes) {
   EXPECT_NEAR(b, a, 0.03 * a);
 }
 
+// A dropout run is frame-flat and may carry on past the end of its line: every
+// line it crosses is marked, up to the run's last sample.
+TEST(EdgeRingTest, DropoutRunsAreMarkedOnEveryLineTheyCross) {
+  const auto x = picture(0, false, 0);
+  auto f = field(x, 0);
+  const uint64_t start =
+      orc::frame_line_sample_offset(orc::VideoSystem::PAL, kSpl, 100) + 1100;
+  orc::edge_ring::mark_dropouts({{start, 200}}, kSpl, 0, f);
+  EXPECT_FALSE(f.dropped(100, 1099, 1100));
+  EXPECT_TRUE(f.dropped(100, 1100, 1101));
+  EXPECT_TRUE(f.dropped(100, 1134, 1135));
+  EXPECT_TRUE(f.dropped(101, 0, 1));
+  EXPECT_TRUE(f.dropped(101, 164, 165));
+  EXPECT_FALSE(f.dropped(101, 165, 166));
+  EXPECT_FALSE(f.dropped(102, 0, static_cast<int>(kSpl)));
+  // the same run marks nothing on the second field
+  auto g = field(x, 1);
+  orc::edge_ring::mark_dropouts({{start, 200}}, kSpl,
+                                orc::field1_lines(orc::VideoSystem::PAL), g);
+  EXPECT_TRUE(g.dropout.empty());
+}
+
+// No event is found on a dropout, including on the lines a long run wraps
+// onto; the other rows keep theirs.
+TEST(EdgeRingTest, FindsNoEventsOnDropouts) {
+  const auto x = picture(0, false, 0);
+  const auto clean = field(x, 0);
+  auto dropped = field(x, 0);
+  // from the start of field line 60 through the whole of line 61
+  const uint64_t start =
+      orc::frame_line_sample_offset(orc::VideoSystem::PAL, kSpl, 60);
+  orc::edge_ring::mark_dropouts({{start, static_cast<uint32_t>(2 * kSpl)}},
+                                kSpl, 0, dropped);
+  auto on_row = [](const std::vector<orc::edge_ring::Event>& e, int row) {
+    return std::count_if(e.begin(), e.end(),
+                         [row](const auto& v) { return v.row == row; });
+  };
+  const auto a = orc::edge_ring::find_events(clean);
+  const auto b = orc::edge_ring::find_events(dropped);
+  ASSERT_GT(on_row(a, 60), 10);
+  ASSERT_GT(on_row(a, 61), 10);
+  EXPECT_EQ(on_row(b, 60), 0);
+  EXPECT_EQ(on_row(b, 61), 0);
+  EXPECT_EQ(on_row(b, 59), on_row(a, 59));
+  EXPECT_EQ(on_row(b, 62), on_row(a, 62));
+}
+
+// Where the line carries chroma, rising edges are measured on the vertical
+// comb and are isolated-class on every row, both when measured and when
+// corrected: a class judged per row on the composite (whose lead-in the
+// subcarrier makes look textured) would treat the rows of one edge apart.
+TEST(EdgeRingTest, ColourEdgesAreIsolatedClassOnEveryRow) {
+  const auto f = field(picture(0, false, 0, 0.03, 0.15), 0);
+  const auto events = orc::edge_ring::find_events(f);
+  const auto measured = orc::edge_ring::measured_features(f, events);
+  int combed_rises = 0;
+  for (const auto& s : measured.steps) {
+    if (s.size <= 0 || s.mode != 1) continue;
+    ++combed_rises;
+    EXPECT_EQ(s.edge_class, 0) << "row " << s.row;
+  }
+  EXPECT_GT(combed_rises, 200);
+  const auto correction = orc::edge_ring::correction_features(
+      f, events, orc::edge_ring::PairMode::Untouched);
+  int colour_rises = 0;
+  for (const auto& s : correction.steps) {
+    if (s.size <= 0 || s.row >= 100) continue;
+    ++colour_rises;
+    // the class the correction takes: isolated when first <= 0.1 step
+    EXPECT_LE(s.first, 0.1 * s.event_step) << "row " << s.row;
+  }
+  EXPECT_GT(colour_rises, 200);
+}
+
 TEST(EdgeRingTest, FittedTemplatesRemoveTheRingAndHalo) {
   std::vector<std::vector<int16_t>> fit_frames, test_frames;
   // eight line-art frames: the line term needs kMinLineArtFrames
@@ -329,6 +423,9 @@ TEST(EdgeRingTest, FittedTemplatesRemoveTheRingAndHalo) {
   const auto after = residual(sums_of(output));
   EXPECT_GT(before.rise, 0.01);
   EXPECT_LT(after.rise, 0.5 * before.rise);
+  EXPECT_GT(w->gains.fall, 0.0);
+  EXPECT_GT(before.fall, 0.01);
+  EXPECT_LT(after.fall, 0.5 * before.fall);
   EXPECT_GT(before.line, 0.01);
   EXPECT_LT(after.line, 0.25 * before.line);
   // Outside the picture nothing changes.
@@ -450,6 +547,136 @@ TEST(EdgeRingCorrectStageTest, RefusesAMalformedTrack) {
   EXPECT_FALSE(stage.set_parameters({{"ring_track", std::string("1-2:f")}}));
   EXPECT_FALSE(stage.set_parameters({{"other", std::string()}}));
   EXPECT_TRUE(stage.set_parameters({{"ring_track", std::string()}}));
+}
+
+// ---------------------------------------------------------------------------
+// Edge Ring Calibration tool
+// ---------------------------------------------------------------------------
+
+using Status = orc::StageAnalysisReport::Status;
+
+// The inputs and cancel flag a run is given.
+class FakeJobContext final : public orc::IToolJobContext {
+ public:
+  explicit FakeJobContext(std::vector<orc::ArtifactPtr> inputs,
+                          bool cancelled = false)
+      : inputs_(std::move(inputs)), cancelled_(cancelled) {}
+  const std::vector<orc::ArtifactPtr>& inputs() const override {
+    return inputs_;
+  }
+  void report_progress(double, const std::string&) override { ++reports; }
+  bool is_cancelled() const override { return cancelled_; }
+
+  int reports = 0;
+
+ private:
+  std::vector<orc::ArtifactPtr> inputs_;
+  bool cancelled_;
+};
+
+// An artifact that is not video.
+class NotVideo : public orc::Artifact {
+ public:
+  NotVideo() : orc::Artifact(orc::ArtifactID("not_video"), orc::Provenance{}) {}
+  std::string type_name() const override { return "not_video"; }
+};
+
+orc::StageAnalysisReport run_tool(FakeJobContext& context) {
+  orc::EdgeRingCorrectStage stage;
+  return stage.run_analysis_tool(orc::edge_ring_calibration_tool::kToolId, {},
+                                 context);
+}
+
+TEST(EdgeRingCalibrationToolTest, TheStageOffersItAsAnAnalysisTool) {
+  orc::EdgeRingCorrectStage stage;
+  const auto tools = stage.get_stage_tools();
+  ASSERT_EQ(tools.size(), 1u);
+  EXPECT_EQ(tools[0].tool_id, "edge_ring_calibration");
+  EXPECT_EQ(tools[0].display_name, "Edge Ring Calibration");
+  EXPECT_EQ(tools[0].kind, orc::StageToolKind::Analysis);
+  EXPECT_EQ(tools[0].contract_id,
+            "decode-orc.stage-tools.edge-ring-calibration.v1");
+}
+
+TEST(EdgeRingCalibrationToolTest, WithoutAnInputItSaysToConnectOne) {
+  FakeJobContext context({});
+  const auto report = run_tool(context);
+  EXPECT_EQ(report.status, Status::Failed);
+  EXPECT_EQ(report.summary,
+            "Connect a source to the Edge Ring Correct node first.");
+  EXPECT_TRUE(report.parameter_changes.empty());
+}
+
+TEST(EdgeRingCalibrationToolTest, AnInputThatIsNotVideoFails) {
+  FakeJobContext context({std::make_shared<NotVideo>()});
+  const auto report = run_tool(context);
+  EXPECT_EQ(report.status, Status::Failed);
+  EXPECT_EQ(report.summary, "The input produces no video.");
+}
+
+TEST(EdgeRingCalibrationToolTest, AnUnknownToolFails) {
+  orc::EdgeRingCorrectStage stage;
+  FakeJobContext context({std::make_shared<PictureSource>(2, true, 2)});
+  const auto report = stage.run_analysis_tool("no_such_tool", {}, context);
+  EXPECT_EQ(report.status, Status::Failed);
+  EXPECT_EQ(context.reports, 0);
+}
+
+TEST(EdgeRingCalibrationToolTest, ACancelledRunReportsCancelled) {
+  FakeJobContext context({std::make_shared<PictureSource>(6, true, 2)},
+                         /*cancelled=*/true);
+  const auto report = run_tool(context);
+  EXPECT_EQ(report.status, Status::Cancelled);
+  EXPECT_TRUE(report.parameter_changes.empty());
+}
+
+// Apply to Stage writes the calibration's own track, and the report lists
+// every window.
+TEST(EdgeRingCalibrationToolTest, TheCertifiedTrackIsWhatApplyWrites) {
+  PictureSource source(36, true, 2);
+  orc::EdgeRingCalibrationOptions o;
+  o.window_frames = 18;
+  o.frames_per_third = 3;
+  o.probe_stride = 1;
+  o.min_spacing = 1;
+  const auto c = orc::calibrate_edge_ring(source, o, nullptr);
+  ASSERT_FALSE(c.track.empty());
+  const auto report = orc::edge_ring_calibration_tool::report(c);
+  EXPECT_EQ(report.status, Status::Success);
+  ASSERT_EQ(report.parameter_changes.count("ring_track"), 1u);
+  EXPECT_EQ(std::get<std::string>(report.parameter_changes.at("ring_track")),
+            c.track.to_string());
+  EXPECT_EQ(report.items.size(), c.windows.size());
+  EXPECT_EQ(std::get<int64_t>(report.statistics.at("windows")),
+            static_cast<int64_t>(c.windows.size()));
+  EXPECT_EQ(std::get<int64_t>(report.statistics.at("windowsCorrected")),
+            static_cast<int64_t>(c.track.windows().size()));
+}
+
+// No certified window: Apply clears the track, so the stage changes nothing.
+TEST(EdgeRingCalibrationToolTest, NoCertifiedWindowClearsTheTrack) {
+  orc::EdgeRingCalibration c;
+  orc::EdgeRingWindowReport w;
+  w.first_frame = 0;
+  w.end_frame = 100;
+  w.fitted = true;
+  w.reasons = {"no certain gain"};
+  c.windows.push_back(w);
+  const auto report = orc::edge_ring_calibration_tool::report(c);
+  EXPECT_EQ(report.status, Status::Success);
+  EXPECT_EQ(std::get<std::string>(report.parameter_changes.at("ring_track")),
+            "");
+  ASSERT_EQ(report.items.size(), 1u);
+  EXPECT_EQ(report.items[0].type, "identity");
+  EXPECT_EQ(report.items[0].message, "no certain gain");
+}
+
+// Nothing read (a source that is not PAL composite): nothing to apply.
+TEST(EdgeRingCalibrationToolTest, NothingReadSetsNothing) {
+  const auto report =
+      orc::edge_ring_calibration_tool::report(orc::EdgeRingCalibration{});
+  EXPECT_TRUE(report.parameter_changes.empty());
+  EXPECT_NE(report.summary.find("PAL composite"), std::string::npos);
 }
 
 }  // namespace
