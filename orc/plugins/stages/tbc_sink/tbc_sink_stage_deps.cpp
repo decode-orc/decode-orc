@@ -46,9 +46,10 @@ void TBCSinkStageDeps::init(TriggerProgressCallback progress_callback,
 namespace {
 
 // PAL: the frame is the 4fsc lattice, the TBC file is line-locked, so the run
-// is mapped back to the line-locked samples that cover it in each field it
-// touches (the inverse of the TBC source's lattice resample) and then split
-// at the 1135-sample TBC line boundaries.
+// is mapped back to the line-locked samples that lie within it in each field
+// it touches (line_locked_span_within(): the TBC source rounded the run
+// outward onto the lattice, so rounding it back inward returns the run it
+// read) and then split at the 1135-sample TBC line boundaries.
 void split_pal_dropout_run(const DropoutRun& run,
                            std::vector<DropoutInfo>& tbc_f1_dropouts,
                            std::vector<DropoutInfo>& tbc_f2_dropouts) {
@@ -65,7 +66,7 @@ void split_pal_dropout_run(const DropoutRun& run,
     const int64_t last = std::min(run_last, field_last);
     if (last < first) continue;
 
-    const auto span = pal_line_locked::line_locked_span(
+    const auto span = pal_line_locked::line_locked_span_within(
         field, first - field_start, last - field_start);
     auto& out = (field == 1) ? tbc_f1_dropouts : tbc_f2_dropouts;
     constexpr int64_t kLine = kPalSamplesPerLineNominal;

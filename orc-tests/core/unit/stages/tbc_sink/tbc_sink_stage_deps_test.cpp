@@ -820,7 +820,9 @@ TEST_F(TBCSinkFieldOrderTest, WriteTbc_PalResamplesTheLatticeBackToLineLocked) {
   }
 }
 
-// PAL dropouts are mapped back to the line-locked samples that cover them.
+// PAL dropouts are mapped back to the line-locked samples that lie within
+// them: the TBC source rounded them outward onto the lattice, so rounding
+// back outward again would widen them on every pass through a project.
 TEST_F(TBCSinkFieldOrderTest, WriteTbc_PalDropoutsMapBackToLineLocked) {
   const std::vector<int16_t> frame(static_cast<size_t>(orc::kPalFrameSamples),
                                    static_cast<int16_t>(orc::kPalBlanking));
@@ -842,8 +844,8 @@ TEST_F(TBCSinkFieldOrderTest, WriteTbc_PalDropoutsMapBackToLineLocked) {
   const auto check = [&](size_t index, orc::FieldID field, double j_first,
                          double j_last, double c) {
     const auto first =
-        static_cast<uint64_t>(std::floor(line_locked(j_first, c)));
-    const auto last = static_cast<uint64_t>(std::ceil(line_locked(j_last, c)));
+        static_cast<uint64_t>(std::ceil(line_locked(j_first, c)));
+    const auto last = static_cast<uint64_t>(std::floor(line_locked(j_last, c)));
     const auto& [fid, di] = written_dropouts_[index];
     EXPECT_EQ(fid, field);
     EXPECT_EQ(di.line, static_cast<uint32_t>(first / kL));
@@ -851,7 +853,7 @@ TEST_F(TBCSinkFieldOrderTest, WriteTbc_PalDropoutsMapBackToLineLocked) {
     EXPECT_EQ(di.end_sample, static_cast<uint32_t>(last % kL + 1));
   };
   check(0, orc::FieldID(0), 300 * kL + 501, 300 * kL + 552, 0);
-  EXPECT_EQ(written_dropouts_[0].second.start_sample, 499u);
+  EXPECT_EQ(written_dropouts_[0].second.start_sample, 500u);
   check(1, orc::FieldID(1), 200 * kL + 101, 200 * kL + 151, 2);
 }
 
