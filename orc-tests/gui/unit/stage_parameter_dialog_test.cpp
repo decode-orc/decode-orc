@@ -19,12 +19,14 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSignalSpy>
 #include <QSlider>
 #include <QSpinBox>
+#include <QTimer>
 #include <map>
 #include <string>
 #include <vector>
@@ -122,6 +124,28 @@ orc::ParameterDescriptor makeDescriptor(
   desc.constraints.max_value = max_value;
   desc.constraints.allowed_strings = allowed_strings;
   return desc;
+}
+
+orc::AnalysisToolInfo makeTool(const std::string& id, const std::string& name,
+                               const std::string& kind) {
+  orc::AnalysisToolInfo tool;
+  tool.id = id;
+  tool.name = name;
+  tool.description = name + " description";
+  tool.stage_tool_kind = kind;
+  tool.stage_tool_contract = "test." + id + ".v1";
+  return tool;
+}
+
+// The parameters a picture calibration sets two of, and one it leaves alone.
+std::vector<orc::ParameterDescriptor> makePictureDescriptors() {
+  return {makeDescriptor("contrast", "Contrast", orc::ParameterType::DOUBLE,
+                         1.0, 0.25, 4.0),
+          makeDescriptor("brightness", "Brightness", orc::ParameterType::DOUBLE,
+                         0.0, -50.0, 50.0),
+          makeDescriptor("encoder_crf", "Encoder CRF",
+                         orc::ParameterType::INT32, static_cast<int32_t>(18),
+                         static_cast<int32_t>(0), static_cast<int32_t>(51))};
 }
 
 }  // namespace
@@ -1378,6 +1402,117 @@ TEST(StageParameterDialogTest, LiveUpdate_RenamesCancelToClose) {
   EXPECT_EQ(cancel->text(), "Close");
   live_update->setChecked(false);
   EXPECT_EQ(cancel->text(), "Cancel");
+}
+
+TEST(StageParameterDialogTest, ToolButton_IsOnlyForPictureCalibration) {
+  EXPECT_TRUE(orc::isParameterWindowTool(
+      makeTool("picture_calibration", "Picture Calibration", "analysis")));
+  EXPECT_FALSE(orc::isParameterWindowTool(makeTool(
+      "ffmpeg_preset_config", "FFmpeg Preset Config", "config_dialog")));
+  EXPECT_FALSE(orc::isParameterWindowTool(
+      makeTool("field_mapping", "Disc Mapper", "analysis")));
+}
+
+TEST(StageParameterDialogTest, ToolButton_SitsRightAboveTheResetButton) {
+  (void)ensureApplication();
+
+  StageParameterDialog dialog("video_sink", "Video Sink", "",
+                              makePictureDescriptors(), {});
+  EXPECT_EQ(dialog.findChild<QPushButton*>("stage_tool_button"), nullptr);
+  dialog.add_tool_button(
+      makeTool("picture_calibration", "Picture Calibration", "analysis"));
+  dialog.show();
+  QApplication::processEvents();
+
+  auto* button = dialog.findChild<QPushButton*>("stage_tool_button");
+  ASSERT_NE(button, nullptr);
+  EXPECT_EQ(button->text(), "Picture Calibration...");
+  EXPECT_TRUE(button->toolTip().startsWith("Picture Calibration description"));
+
+  QPushButton* reset = nullptr;
+  for (auto* candidate : dialog.findChildren<QPushButton*>()) {
+    if (candidate->text() == "Reset to Defaults") {
+      reset = candidate;
+    }
+  }
+  ASSERT_NE(reset, nullptr);
+  const QPoint tool_at = button->mapTo(&dialog, QPoint(0, 0));
+  const QPoint reset_at = reset->mapTo(&dialog, QPoint(0, 0));
+  EXPECT_EQ(tool_at.x(), reset_at.x());
+  EXPECT_LE(tool_at.y() + button->height(), reset_at.y());
+  EXPECT_LT(reset_at.y() - (tool_at.y() + button->height()), button->height())
+      << "nothing fits between them";
+}
+
+TEST(StageParameterDialogTest, ToolButton_LeavesTheFormAtFullHeight) {
+  (void)ensureApplication();
+
+  StageParameterDialog dialog("video_sink", "Video Sink", "",
+                              makePictureDescriptors(), {});
+  dialog.add_tool_button(
+      makeTool("picture_calibration", "Picture Calibration", "analysis"));
+  dialog.show();
+  QApplication::processEvents();
+
+  const auto* scroll = dialog.findChild<QScrollArea*>("parameter_scroll_area");
+  ASSERT_NE(scroll, nullptr);
+  EXPECT_EQ(scroll->height(), scroll->widget()->layout()->sizeHint().height());
+}
+
+TEST(StageParameterDialogTest, ToolButton_AppliesEditsBeforeOpeningTheTool) {
+  (void)ensureApplication();
+
+  StageParameterDialog dialog("video_sink", "Video Sink", "",
+                              makePictureDescriptors(), {});
+  dialog.add_tool_button(
+      makeTool("picture_calibration", "Picture Calibration", "analysis"));
+  QStringList signals_seen;
+  QObject::connect(&dialog, &StageParameterDialog::update_requested,
+                   [&] { signals_seen << "update"; });
+  QObject::connect(&dialog, &StageParameterDialog::tool_requested,
+                   [&] { signals_seen << "tool"; });
+
+  auto* crf =
+      qobject_cast<QSpinBox*>(widgetForDisplayName(dialog, "Encoder CRF"));
+  auto* button = dialog.findChild<QPushButton*>("stage_tool_button");
+  ASSERT_NE(crf, nullptr);
+  ASSERT_NE(button, nullptr);
+
+  button->click();
+  EXPECT_EQ(signals_seen, QStringList({"tool"})) << "nothing to apply";
+
+  signals_seen.clear();
+  crf->setValue(12);
+  button->click();
+  EXPECT_EQ(signals_seen, QStringList({"update", "tool"}));
+  EXPECT_FALSE(dialog.has_unapplied_edits());
+}
+
+TEST(StageParameterDialogTest, ToolButton_KeepsTheToolShutWhenEditsAreRefused) {
+  (void)ensureApplication();
+
+  StageParameterDialog dialog(
+      "video_sink", "Video Sink", "",
+      {makeDescriptor("output_path", "Output File",
+                      orc::ParameterType::FILE_PATH, std::string(""))},
+      {});
+  dialog.add_tool_button(
+      makeTool("picture_calibration", "Picture Calibration", "analysis"));
+  QSignalSpy tool_spy(&dialog, &StageParameterDialog::tool_requested);
+
+  // "-" used to mean stdout, and is refused.
+  dialog.findChild<QLineEdit*>("file_path_edit")->setText("-");
+  bool told = false;
+  QTimer::singleShot(0, [&told] {
+    if (auto* box =
+            qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+      told = true;
+      box->accept();
+    }
+  });
+  dialog.findChild<QPushButton*>("stage_tool_button")->click();
+  EXPECT_TRUE(told);
+  EXPECT_EQ(tool_spy.count(), 0);
 }
 
 }  // namespace gui_unit_test

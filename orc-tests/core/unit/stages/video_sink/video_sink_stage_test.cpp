@@ -13,9 +13,11 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../../../../orc/plugins/stages/common/config-tools/stage_config_wire.h"
+#include "../../include/fake_tool_job_context.h"
 
 namespace orc_unit_test {
 namespace {
@@ -389,7 +391,8 @@ TEST(VideoSinkStageTest, StageTools_IncludeFfmpegPresetConfig) {
   orc::VideoSinkStage stage;
   const auto tools = stage.get_stage_tools();
 
-  ASSERT_EQ(tools.size(), 1U);
+  // The preset dialog, and Picture Calibration (tested below).
+  ASSERT_EQ(tools.size(), 2U);
   EXPECT_EQ(tools.front().tool_id, "ffmpeg_preset_config");
   EXPECT_EQ(tools.front().contract_id,
             orc::config_wire::kFfmpegPresetContractId);
@@ -722,6 +725,69 @@ TEST(VideoSinkStageTest, NoiseReductionMode_DefaultsToFullAndRoundTrips) {
       {{"noise_reduction_mode", std::string("spatial_only")}}));
   EXPECT_EQ(stage.get_parameters().at("noise_reduction_mode"),
             orc::ParameterValue(std::string("still_only")));
+}
+
+TEST(VideoSinkStageTest, ContrastAndBrightness_DefaultToThePictureAsDecoded) {
+  orc::VideoSinkStage stage;
+  const auto params = stage.get_parameters();
+  EXPECT_EQ(params.at("contrast"), orc::ParameterValue(1.0));
+  EXPECT_EQ(params.at("brightness"), orc::ParameterValue(0.0));
+
+  const auto descriptors = stage.get_parameter_descriptors(
+      orc::VideoSystem::NTSC, orc::SourceType::Composite);
+  for (const auto& [name, value] :
+       {std::pair{"contrast", 1.0}, std::pair{"brightness", 0.0}}) {
+    const auto* descriptor = find_parameter(descriptors, name);
+    ASSERT_NE(descriptor, nullptr) << name;
+    EXPECT_EQ(descriptor->type, orc::ParameterType::DOUBLE) << name;
+    ASSERT_TRUE(descriptor->constraints.default_value.has_value()) << name;
+    EXPECT_EQ(*descriptor->constraints.default_value,
+              orc::ParameterValue(value))
+        << name;
+  }
+}
+
+TEST(VideoSinkStageTest, ContrastAndBrightness_SetParametersChecksRanges) {
+  orc::VideoSinkStage stage;
+  ASSERT_TRUE(stage.set_parameters({{"contrast", 1.25}, {"brightness", -2.5}}));
+  EXPECT_EQ(stage.get_parameters().at("contrast"), orc::ParameterValue(1.25));
+  EXPECT_EQ(stage.get_parameters().at("brightness"), orc::ParameterValue(-2.5));
+
+  EXPECT_FALSE(stage.set_parameters({{"contrast", 0.1}}));
+  EXPECT_FALSE(stage.set_parameters({{"contrast", 5.0}}));
+  EXPECT_FALSE(stage.set_parameters({{"brightness", 60.0}}));
+  // A refused set changes nothing.
+  EXPECT_EQ(stage.get_parameters().at("contrast"), orc::ParameterValue(1.25));
+  EXPECT_EQ(stage.get_parameters().at("brightness"), orc::ParameterValue(-2.5));
+}
+
+TEST(VideoSinkStageTest, PictureCalibration_IsAnAnalysisToolWithNoOptions) {
+  orc::VideoSinkStage stage;
+  const auto tools = stage.get_stage_tools();
+  const auto it = std::find_if(tools.begin(), tools.end(), [](const auto& t) {
+    return t.tool_id == "picture_calibration";
+  });
+  ASSERT_NE(it, tools.end());
+  EXPECT_EQ(it->kind, orc::StageToolKind::Analysis);
+
+  EXPECT_TRUE(stage.analysis_tool_parameters("picture_calibration").empty());
+}
+
+TEST(VideoSinkStageTest, PictureCalibration_FailsWithoutAnInput) {
+  orc::VideoSinkStage stage;
+  FakeToolJobContext job({});
+  const auto report = stage.run_analysis_tool("picture_calibration", {}, job);
+  EXPECT_EQ(report.status, orc::StageAnalysisReport::Status::Failed);
+  EXPECT_FALSE(report.summary.empty());
+  EXPECT_TRUE(report.parameter_changes.empty());
+}
+
+TEST(VideoSinkStageTest, PictureCalibration_RefusesAnUnknownTool) {
+  orc::VideoSinkStage stage;
+  FakeToolJobContext job({});
+  const auto report = stage.run_analysis_tool("no_such_tool", {}, job);
+  EXPECT_EQ(report.status, orc::StageAnalysisReport::Status::Failed);
+  EXPECT_NE(report.summary.find("no_such_tool"), std::string::npos);
 }
 
 TEST(VideoSinkStageTest, SetParameters_AcceptsAndIgnoresRetiredCoringKeys) {

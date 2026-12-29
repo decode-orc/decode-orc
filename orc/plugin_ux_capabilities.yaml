@@ -306,7 +306,7 @@ capabilities:
     cli: orc-cli tools list <project> [<node>]
     cli_group: tools
     cli_help: "list <project> [<node>]"
-    gui: Stage Tools submenu of the stage context menu
+    gui: Stage Tools submenu of the stage context menu, and Picture Calibration in the Video Sink's Edit Parameters...
     gui_evidence: "Stage Tools"
 
   - id: tools.run

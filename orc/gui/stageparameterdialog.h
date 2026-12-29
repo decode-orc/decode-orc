@@ -10,6 +10,7 @@
 #pragma once
 
 #include <orc/stage/params/parameter_types.h>
+#include <orc_analysis.h>  // For AnalysisToolInfo
 #include <stage_ux_strings.h>
 
 #include <QCheckBox>
@@ -114,6 +115,14 @@ class StageParameterDialog : public QDialog {
   bool refresh_values(const std::map<std::string, orc::ParameterValue>& values);
 
   /**
+   * @brief Offer a tool that fills in values of this form
+   *
+   * Adds its button above the reset button (see orc::isParameterWindowTool()).
+   * Call it at most once, before the window is first shown.
+   */
+  void add_tool_button(const orc::AnalysisToolInfo& tool);
+
+  /**
    * @brief Whether the form differs from the values last applied from it
    */
   bool has_unapplied_edits() const;
@@ -176,6 +185,10 @@ class StageParameterDialog : public QDialog {
   // with modal errors — a half-finished edit is a normal transient state.
   void live_update_requested();
 
+  // Emitted when the user presses the tool's button, after update_requested()
+  // if the form held edits.
+  void tool_requested();
+
  private slots:
   void on_reset_defaults();
   void on_validate_and_accept();
@@ -193,6 +206,8 @@ class StageParameterDialog : public QDialog {
   QPushButton* reset_button_;
   QCheckBox* live_update_check_;
   QWidget* button_row_;
+  // Null unless add_tool_button() was called.
+  QPushButton* tool_button_ = nullptr;
   // Always built, shown only when there is a description to show: the text is
   // part of the context and a refresh can give a stage a note it did not open
   // with (or take one away).
@@ -295,6 +310,9 @@ class StageParameterDialog : public QDialog {
 
   void reset_to_defaults();
   bool validate_values();
+
+  // Applies any edits, then asks for the tool to be opened.
+  void request_tool();
 
   // Helper to set widget value from ParameterValue
   void set_widget_value(const std::string& param_name,

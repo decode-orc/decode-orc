@@ -67,6 +67,15 @@ class ORC_VIEW_SUPPORT_EXPORT AnalysisToolWindow : public QDialog {
   /// Store the refresh option, then close.
   void accept() override;
 
+  /**
+   * @brief Leave out the parameters and the refresh option
+   *
+   * For a tool with nothing for the user to choose; call it before the window
+   * is shown. The tool then runs with its parameters' defaults, and the window
+   * neither shows nor changes the node's refresh tool.
+   */
+  void hideOptions();
+
   // ---- for tests and subclasses ----
 
   /// Start a run with the parameters as shown; does nothing while one runs.

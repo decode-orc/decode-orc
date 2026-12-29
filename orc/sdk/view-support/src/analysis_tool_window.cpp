@@ -172,6 +172,15 @@ AnalysisToolWindow::~AnalysisToolWindow() {
   }
 }
 
+void AnalysisToolWindow::hideOptions() {
+  // With no parameters sent, the host runs the tool with their defaults.
+  info_.parameters.clear();
+  parameters_layout_->parentWidget()->hide();
+  refresh_ = {};
+  delete refresh_check_;
+  refresh_check_ = nullptr;
+}
+
 void AnalysisToolWindow::ensureParameters() {
   if (parameters_built_) {
     return;

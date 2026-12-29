@@ -437,6 +437,8 @@ A numeric parameter the stage bounds on both sides is shown as a slider with its
 
 Tick **Live update** to have changes applied to the preview as they are made, without pressing Update. While it is ticked the Cancel button reads **Close**: the values have already been applied, so closing the window is all that is left to do and nothing is taken back. This suits any value judged by eye — black and white levels, chroma gain — where it is quicker to adjust and look than to type a number and apply it. Edits are applied once they settle, so holding a spin box arrow down re-renders once rather than once per step, and a set of values the stage rejects is simply left unapplied until it makes sense again. Editing a file path never starts a live update, because a path is typed a character at a time; use **Update** or **OK** for those. Live update starts off each time the dialogue is opened.
 
+On a Video Sink, **Picture Calibration…** above **Reset to Defaults** opens the [Picture Calibration](../stages/sink-core-stages.md) tool, which sets the picture's levels and colour from the colour bars on the disc. It works from the values the stage holds, so edits not yet applied are applied first, as **Update** does. When it applies its result, the window shows the new values.
+
 CLI: `orc-cli stages info <stage>` describes the same parameters — display name, description, type, whether it is required, default, range, allowed values and dependencies. `orc-cli stages info <stage> --json` reports them in machine-readable form, with defaults in the stored, 0-based form a project file uses.
 
 ### Running Stage Tools
