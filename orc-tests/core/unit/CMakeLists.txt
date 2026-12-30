@@ -219,6 +219,9 @@ orc_add_core_unit_tests(
         stages/video_sink/palcolour_test.cpp
         stages/video_sink/pal_output_raster_test.cpp
         stages/video_sink/pal_still_test.cpp
+        stages/video_sink/picture_calibration_stage_test.cpp
+        stages/video_sink/picture_calibration_test.cpp
+        stages/video_sink/picture_calibration_tool_test.cpp
         stages/video_sink/palstilldecoder_test.cpp
         stages/video_sink/secamdecoder_test.cpp
         stages/video_sink/sourcefield_test.cpp

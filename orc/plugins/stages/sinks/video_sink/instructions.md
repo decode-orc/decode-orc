@@ -65,11 +65,17 @@ Output bit depth for `mkv-ffv1-bt601`. Values: `8` (yuv422p) or `10` (yuv422p10l
 ### ffv1_slices (string)
 Number of FFV1 slices per frame (FFV1 formats only: `mkv-ffv1`, `mkv-ffv1-bt601`). Values: `auto`, `4`, `12`, `16`, `24`, `30`, `36`. Default: `auto` — 4 for `mkv-ffv1`, 16 for `mkv-ffv1-bt601`. The slice count is fixed at encode time and caps how far a decoder can parallelise, so a file meant for real-time playback wants enough slices to saturate the playback machine's cores. Higher counts cost a little compression.
 
+### contrast (double)
+Luma gain about black, applied to every decoded frame: 1.0 leaves the picture as decoded, above 1 stretches it towards white, below 1 compresses it towards black. With the luma `y` measured from black in units of the black-to-white range, the picture gets `contrast·y + brightness`. Black stays at reference black (Y′ 16) unless `brightness` moves it. The correction is applied before the weave decision, the noise reduction and the output's clipping, so a decode that came out too bright loses nothing to the clip. A MAME export leaves the VBI rows above the picture alone. The [Picture Calibration](#picture-calibration) tool sets it from the colour bars on the disc. Range: 0.25–4.0. Default: `1.0`.
+
+### brightness (double)
+Luma offset in percent of the black-to-white range, added after `contrast`: negative darkens the picture, positive lightens it. The [Picture Calibration](#picture-calibration) tool sets it. Range: -50 to 50. Default: `0`.
+
 ### chroma_gain (double)
-Chroma gain multiplier applied before output. Range: 0.0–10.0. Default: `1.0`.
+Chroma gain multiplier applied before output: the saturation. The [Picture Calibration](#picture-calibration) tool sets it from the colour bars on the disc. Range: 0.0–10.0. Default: `1.0`.
 
 ### chroma_phase (double)
-Chroma phase rotation in degrees. Range: -180 to 180. Default: `0`.
+Chroma phase rotation in degrees: the hue. On NTSC the [Picture Calibration](#picture-calibration) tool sets it from the colour bars on the disc. Range: -180 to 180. Default: `0`.
 
 ### noise_reduction (double)
 Noise reduction in dB, applied after decoding to every decoder, in raw and FFmpeg output modes. Where the picture is still, each decoded frame is blended towards the previous output, so noise averages out over successive frames at no cost in detail. Where it is not, the frame is smoothed within itself by a small window that leaves edges and detail above the noise alone: moving picture, a scene cut, the first frame, and any frame that does not continue the one before it (a disc of stills, where every frame is a different picture, is the usual case) all get this spatial filter instead, so no part of the output is left at the input noise level and nothing of a previous picture is blended into an unrelated one. With `noise_reduction_mode` set to `still_only` they are left as they came instead. The spatial filter reaches just under 6 dB; above that the temporal part keeps rising and the spatial part stays at its maximum. The filter lengthens an export by about a fifth with the fastest decoders (`ntsc2d`, `pal2d`) and by less with the others, though on some material it can reach a half. The preview shows the filtered picture: stepping to the next frame continues the filter, and jumping to any other frame first runs it over the four frames before that one, so a preview seek costs up to five decodes. Range: 0.0–12.0. Default: `0` (disabled; the output is identical to an export without it).
@@ -200,6 +206,46 @@ selector:
 
 ### FFmpeg Preset Config
 Opens a preset helper dialog that lets you select common encoder configurations without manually setting each parameter. Invoke from the Stage Tools menu. Applying a preset switches the stage to FFmpeg output mode. The **LaserDisc Emulation** category holds the emulation presets: **FFV1 for VP415e** (`mkv-ffv1-bt601`, also listed under Lossless/Archive) and **H.264 for VP415e** (`mkv-h264`), which turn on audio, disc metadata and chapter markers and return the display aspect ratio to Auto, and **HuffYUV for MAME** (`avi-huffyuv-mame`), which turns on audio, turns chapters, captions and disc metadata off, clears any custom video filter and returns the display aspect ratio to Auto. The **Hardware Acceleration** group appears for presets that can use a hardware encoder, and only when the FFmpeg this build of Decode-Orc uses has one of them (NVENC, Quick Sync, AMF, VA-API or VideoToolbox); **Auto-detect hardware** picks the first. Whether the machine has the hardware is only found out when the export starts. The **Bitrate** box goes up to 100 Mbps, the most `encoder_bitrate` accepts.
+
+### Picture Calibration
+Sets `contrast`, `brightness`, `chroma_gain` and (NTSC) `chroma_phase` from the colour bars on the disc, so that the bars' black lands on reference black (Y′ 16), their 100% white on reference white (Y′ 235), and their colours at full saturation and true hue. A full-range conversion of the export then gives RGB 0 and 255, and 75% bars give RGB 191. Before triggering the export, press **Picture Calibration...** in the Edit Parameters window, then **Run Analysis**, then **Apply to Stage**. There is nothing to choose: it finds the bars by itself. Or run it from the CLI:
+
+```bash
+orc-cli tools run disc.orcprj picture_calibration --node "Video Sink" --apply
+orc-cli disc.orcprj --process
+```
+
+Or make it the stage's refresh tool with `orc-cli tools refresh-config disc.orcprj "Video Sink" picture_calibration`. Then `orc-cli tools refresh disc.orcprj --process` measures and exports in one command.
+
+It searches from both ends of the input, since discs carry their test signals in their first or last frames: the first 256 frames, then the last 256, then the next 256 from each end in turn. It reads each end until it has SMPTE bars there (two fields or more), or for 1792 frames (a minute of NTSC), so bars at one end never hide bars at the other. After bars of another kind it goes on until 1800 more frames, counted at both ends, have shown no bars, in case SMPTE bars follow. A disc without bars is searched from both ends to the middle.
+
+It reads every run of bars it finds to its ends, so the fit has every field of the run. A run has ended once a second's worth of frames (30) on each side of it has turned up no more bars, or the input ends; where a run goes on past the frames read so far, the search reads on from that end before it turns. A frame reader reads one place at a time, so the two ends take turns rather than being read at once; on a hard disk the turn costs a seek, under 2% of the time.
+
+The search reads each frame once and looks at each field undecoded first: at four samples per subcarrier cycle, the mean of four samples is the luma and the difference of samples two apart is the chroma, so it can see whether a field has seven flat bars that fall in luma from left to right, coloured after the first, without decoding it. Only the frames with a field that does are decoded and measured, so the search runs at about the speed the capture can be read. That quick look is set more leniently than the measurement, so it passes every field the measurement would take, and some that it then turns down.
+
+The fields decoded are decoded with the stage's decoder, `chroma_gain` and `chroma_phase`, without `contrast` and `brightness`. Each field is measured on its own, since a disc may carry different signals in its two fields. It recognises:
+
+- SMPTE EG 1 bars: the seven 75% bars over the -I, white, +Q, black and PLUGE row.
+- Full-field bars at 75% or 100%, with or without a black bar after blue. Bars set in a window that fills most of the picture (the seven bars across at least 55% of its width, and most of the upper half) count too. A bar after blue is taken as the black bar only where it sits within 3% of the black-to-white range of the bars' own black: the border around a window, which may sit below black, is left out.
+
+Each bar's level is taken from all its samples in the field, robustly: down each column, the median of the field's even lines and of its odd lines, averaged, and across the bar the mean of those columns. Dropouts and sparkles, which touch a few lines or samples, do not move it (a plain mean would move by their share of the samples times their distance from the bar), and random noise averages out over the several thousand samples a bar holds. Lines that hold something else are left out first: a line whose luma lies, on average across the picture, more than 5% of the black-to-white range from the median is not used, and the median is taken again over the rest. That leaves out the border above or below bars in a window, and the lines where the picture changes. A median is not moved by such lines, but with noise it leans toward them, by a fraction of the noise.
+
+SMPTE bars are the most reliable, because their 100% white patch fixes the luma gain. Full-field 75% bars come next, and 100% bars last, because players and capture chains often clip their peaks. Only the most reliable kind found is used, and each value is the median over the fields of the set used (see below). A field is not used when the bars do not fit: a residual above 2.5% of the black-to-white range for luma or 15% for chroma. Nor is it used when the bars would need a luma gain outside 0.6–1.6, a black offset beyond 30% of the range, a chroma gain outside 0.4–2.5 or a hue error beyond 60°. Staircases, ramps, multiburst, flat fields and bars in colours other than the standard set's (some discs carry a palette of their own in bar form) are not used.
+
+Some discs carry bars at the start and at the end of a side, and the two sets can disagree, since a player's response changes across a disc. It then uses the set that gives the darkest black: each set asks for a `contrast` and a `brightness`, and the one whose correction leaves a picture recorded at black (7.5 IRE on NTSC) at the lowest level wins. Where the set lies on the disc does not matter. Bars less than a second apart are one set, and a set of a single field is left out where another has more, so one odd field does not decide.
+
+It then decodes again, with the values it found, the frames that hold the fields used, and checks that the bars come out right. The check allows 1% in luma gain, 0.5% in black, 2% in saturation and 1° in hue. Apply to Stage writes the four values. A check that fails sets nothing.
+
+The report says:
+
+- where each kind of bars was found, as runs of fields numbered as the preview numbers them (for example `frame 4 field 2 to frame 6 field 1`), with the luma gain, black, saturation and hue of each run, which fields the fit used and, where there is more than one set of bars, the black the fit gives and the black the next darkest set would give;
+- which frames were searched (for example `frames 1-256 and 53746-54001`), why the search stopped, how many fields passed the quick look and how many frames were decoded;
+- the black and white the bars were decoded at in IRE, their saturation and hue error, and what the check found;
+- each field measured, as an item.
+
+`chroma_gain` and `chroma_phase` are set relative to the values they were measured with, so running the tool again leaves them where they are. On PAL and PAL-M, `chroma_phase` is left alone: the PAL decoders average each line's chroma with the next, whose V is inverted, so a phase error comes out as a loss of saturation rather than a hue error.
+
+When no bars are found, the report says so and Apply to Stage returns the four values to their defaults (the picture as decoded). That way a refreshed template never carries another disc's calibration.
 
 ## Notes
 

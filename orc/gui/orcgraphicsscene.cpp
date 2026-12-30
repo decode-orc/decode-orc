@@ -368,10 +368,14 @@ void OrcGraphicsScene::onNodeContextMenu(QtNodes::NodeId nodeId,
     orc::presenters::AnalysisPresenter analysis_presenter(
         graph_model_.presenter().getCoreProjectHandle());
     auto tool_infos = analysis_presenter.getToolsForStage(node_info.stage_name);
+    tool_infos.erase(std::remove_if(tool_infos.begin(), tool_infos.end(),
+                                    orc::isParameterWindowTool),
+                     tool_infos.end());
 
-    // Every tool the stage advertises is listed, result viewers included: a
-    // viewer entry re-opens the last trigger's results without re-running the
-    // stage, which is the one thing Trigger Stage above cannot do.
+    // Every other tool the stage advertises is listed, result viewers
+    // included: a viewer entry re-opens the last trigger's results without
+    // re-running the stage, which is the one thing Trigger Stage above cannot
+    // do.
     if (tool_infos.empty()) {
       analysis_menu->setEnabled(false);
     } else {

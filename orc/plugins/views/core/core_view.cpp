@@ -101,6 +101,19 @@ QWidget* make_frame_map_range_view(const orc::view::ViewOpenRequest& request) {
   return new FrameMapRangeWindow(request.session, request.parent);
 }
 
+// Picture Calibration is a StageToolKind::Analysis tool: the host's analysis
+// window, with nothing to choose.
+QWidget* make_picture_calibration_view(
+    const orc::view::ViewOpenRequest& request) {
+  if (!request.session) {
+    return nullptr;
+  }
+  auto* window =
+      new orc::view::AnalysisToolWindow(request.session, request.parent);
+  window->hideOptions();
+  return window;
+}
+
 constexpr orc::view::ViewPluginDescriptor kCoreViewDescriptor =
     ORC_VIEW_PLUGIN_DESCRIPTOR("decode-orc.views.core", "1.0.0");
 
@@ -117,6 +130,8 @@ ORC_DEFINE_VIEW_PLUGIN(
                          BurstLevelSessionController>},
     {orc::config_wire::kMaskLineContractId, &make_mask_line_view},
     {orc::config_wire::kFfmpegPresetContractId, &make_ffmpeg_preset_view},
+    {orc::config_wire::kPictureCalibrationContractId,
+     &make_picture_calibration_view},
     {orc::dropout_map_text::kDropoutEditorContractId,
      &make_dropout_editor_view},
     {orc::frame_map_range_contract::kContractId, &make_frame_map_range_view})

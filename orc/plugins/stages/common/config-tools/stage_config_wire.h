@@ -33,6 +33,10 @@ constexpr char kMaskLineContractId[] =
     "decode-orc.stage-tools.mask-line-config.v1";
 constexpr char kFfmpegPresetContractId[] =
     "decode-orc.stage-tools.ffmpeg-preset.v1";
+/// The video sink's Picture Calibration, an analysis tool: its window shares
+/// only this id with the stage.
+constexpr char kPictureCalibrationContractId[] =
+    "decode-orc.stage-tools.picture-calibration.v1";
 
 /// Mask Line, a job (it reads the node's input): the video system and levels
 /// of what the stage masks. No payload.

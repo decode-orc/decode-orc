@@ -1710,6 +1710,15 @@ orc::view::ToolReply MainWindow::applyToolParameters(
     dag_model_->refresh();
     updatePreview();
     refreshOtherStageParameterEditors(node_id);
+
+    // Picture Calibration (the tool that sets contrast) opens from the node's
+    // own editor, which has to show what it set: with the old values, its next
+    // OK would undo the calibration.
+    const auto own_editor = parameter_dialogs_.find(node_id);
+    if (values.count("contrast") != 0 &&
+        own_editor != parameter_dialogs_.end() && own_editor->second) {
+      own_editor->second->refresh_values(presenter->getNodeParameters(node_id));
+    }
   } catch (const std::exception& e) {
     reply.error = e.what();
     return reply;
@@ -3328,6 +3337,21 @@ void MainWindow::onEditParameters(const orc::NodeID& node_id) {
   dialog->set_opening_position(cascade_origin);
 
   QPointer<StageParameterDialog> dialog_ptr(dialog);
+
+  // The tool that fills in values of this window, where the stage has one.
+  const orc::presenters::AnalysisPresenter analysis_presenter(
+      project_.presenter()->getCoreProjectHandle());
+  const auto tools = analysis_presenter.getToolsForStage(editor.stage_name);
+  const auto tool =
+      std::find_if(tools.begin(), tools.end(), orc::isParameterWindowTool);
+  if (tool != tools.end()) {
+    dialog->add_tool_button(*tool);
+    connect(
+        dialog, &StageParameterDialog::tool_requested, this,
+        [this, node_id, tool_info = *tool, stage_name = editor.stage_name]() {
+          runAnalysisForNode(tool_info, node_id, stage_name);
+        });
+  }
   connect(dialog, &StageParameterDialog::update_requested, this,
           [this, node_id, dialog_ptr]() {
             applyStageParameters(node_id, dialog_ptr, false);

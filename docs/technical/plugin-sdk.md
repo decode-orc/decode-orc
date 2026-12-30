@@ -1123,7 +1123,8 @@ is none, the host's own analysis window (`orc::view::AnalysisToolWindow`
 from `orc-view-support`). That window shows the tool's description and
 parameters, runs the tool, shows the summary, writes the changes with Apply
 to Stage, and offers the refresh option. A view can subclass the window to
-offer different parameter controls. The host reaches the interface by
+offer different parameter controls, or call its `hideOptions()` to offer
+neither parameters nor the refresh option. The host reaches the interface by
 `dynamic_cast`, so adding it did not change the stage host ABI.
 
 A project refresh (`orc-cli tools refresh`) runs its tools one after

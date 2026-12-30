@@ -213,6 +213,45 @@ TEST_F(VideoSinkStagePreviewTest,
   EXPECT_FALSE(same_planes(unfiltered, stronger));
 }
 
+TEST_F(VideoSinkStagePreviewTest, ContrastAndBrightness_ApplyToThePicture) {
+  const auto plain = preview(5);
+  ASSERT_TRUE(stage_.set_parameters({{"contrast", 1.2}, {"brightness", 5.0}}));
+  const auto corrected = preview(5);
+
+  const double excursion = orc::kNtscWhite - orc::kNtscBlack;
+  size_t wrong = 0;
+  for (uint32_t y = 0; y < plain.height; ++y) {
+    for (uint32_t x = 0; x < plain.width; ++x) {
+      const size_t i = static_cast<size_t>(y) * plain.width + x;
+      const bool picture = y >= plain.active_y_start &&
+                           y < plain.active_y_end &&
+                           x >= plain.active_x_start && x < plain.active_x_end;
+      const double luma = plain.y_plane[i];
+      const double expected = picture ? orc::kNtscBlack +
+                                            1.2 * (luma - orc::kNtscBlack) +
+                                            0.05 * excursion
+                                      : luma;
+      if (std::abs(corrected.y_plane[i] - expected) > 1e-9) ++wrong;
+    }
+  }
+  EXPECT_EQ(wrong, 0U);
+  EXPECT_EQ(corrected.u_plane, plain.u_plane);
+  EXPECT_EQ(corrected.v_plane, plain.v_plane);
+}
+
+TEST_F(VideoSinkStagePreviewTest, ContrastAndBrightness_RefreshAFilteredFrame) {
+  // The noise filter keeps the last frame it gave.
+  set_strength(kStrengthDb);
+  const auto plain = preview(5);
+  for (const char* name : {"contrast", "brightness"}) {
+    ASSERT_TRUE(stage_.set_parameters({{name, 1.5}}));
+    EXPECT_FALSE(same_planes(preview(5), plain)) << name;
+    ASSERT_TRUE(
+        stage_.set_parameters({{"contrast", 1.0}, {"brightness", 0.0}}));
+    EXPECT_TRUE(same_planes(preview(5), plain)) << name;
+  }
+}
+
 TEST_F(VideoSinkStagePreviewTest,
        ColdRequestForFrameZero_IsFilteredWithinTheFrame) {
   // Frame 0 has no earlier frame to average with, so it comes out smoothed

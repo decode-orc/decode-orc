@@ -24,6 +24,7 @@
 #include <orc/stage/orc_source_parameters.h>
 #include <orc/stage/params/stage_parameter.h>
 #include <orc/stage/preview/orc_rendering.h>  // For PreviewImage definition
+#include <orc/stage/tooling/stage_analysis_tool.h>
 #include <orc/stage/tooling/stage_tool_requests.h>
 #include <orc/stage/video_frame_representation.h>
 
@@ -36,9 +37,11 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "decoder_schedule.h"
+#include "decoders/picture_calibration.h"
 
 // Forward declarations for decoder classes
 struct SourceField;
@@ -114,7 +117,8 @@ class VideoSinkStage : public DAGStage,
                        public IStagePreviewCapability,
                        public IColourPreviewProvider,
                        public StageToolProvider,
-                       public IStageToolRequestHandler {
+                       public IStageToolRequestHandler,
+                       public IStageAnalysisTool {
  public:
   ORC_STAGE_INSTRUCTIONS_MD
   VideoSinkStage();
@@ -178,6 +182,16 @@ class VideoSinkStage : public DAGStage,
       const std::string& contract_id, const std::string& verb,
       const std::vector<uint8_t>& payload) override;
 
+  // IStageAnalysisTool: Picture Calibration (picture_calibration_tool.h),
+  // which sets contrast, brightness, chroma_gain and chroma_phase from the
+  // colour bars in the input.
+  std::vector<ParameterDescriptor> analysis_tool_parameters(
+      const std::string& tool_id) const override;
+  StageAnalysisReport run_analysis_tool(
+      const std::string& tool_id,
+      const std::map<std::string, ParameterValue>& parameters,
+      IToolJobContext& context) override;
+
  private:
   mutable std::mutex
       cached_input_mutex_;  // Protects cached_input_ from race conditions
@@ -234,6 +248,8 @@ class VideoSinkStage : public DAGStage,
     bool has_frame = false;
     uint64_t frame_index = 0;
     std::unique_ptr<ComponentFrame> frame;
+    // The picture correction the filtered frames had.
+    chroma_sink::PictureCorrection correction;
   };
   // Frames decoded in order through a fresh filter before a randomly sought
   // preview frame. The warm-up frames are decoded in one call with the
@@ -308,6 +324,12 @@ class VideoSinkStage : public DAGStage,
   std::string ffv1_slices_;      // "auto" or an explicit FFV1 slice count
   bool embed_disc_metadata_;     // Attach the LaserDisc VBI document (MKV)
   std::string disc_metadata_detail_;  // "map" or "full"
+  // Luma correction applied to every decoded frame: y' = contrast * y +
+  // brightness, with y measured from black in units of the black-to-white
+  // excursion and brightness in percent of it. Set by hand or by the Picture
+  // Calibration tool.
+  double contrast_ = 1.0;
+  double brightness_ = 0.0;
 
   // Status tracking
   std::string trigger_status_;
@@ -336,10 +358,33 @@ class VideoSinkStage : public DAGStage,
   // chapter/disc-metadata VBI was not collected beforehand: each frame is
   // observed as the export reads it, and the backend adds the metadata once
   // the frames are written.
+  //
+  // pass says what else the run does: the Picture Calibration tool decodes
+  // a few frames and measures their colour bars instead of writing a file.
+  // observation_context is needed only with vbi_during_export.
+  struct ExportPass {
+    // Set for a measuring run: the frames go to a colour bar scan, whose
+    // measurements are appended here, instead of to the output file. The
+    // run decodes the source's own active picture, without noise reduction
+    // or the fixed BT.601 and MAME grids.
+    std::vector<chroma_sink::PatternMeasurement>* measurements = nullptr;
+    // The input frame ids a measuring run decodes (inclusive), within the
+    // input's frame range; nullopt = the whole range.
+    std::optional<std::pair<FrameID, FrameID>> frames;
+    // Whether the frames get contrast_ and brightness_. A measuring run
+    // turns it off to measure the picture as decoded.
+    bool apply_correction = true;
+    // At most this many decoding threads; 0 = as many as the export uses.
+    int32_t max_threads = 0;
+  };
   bool run_export_trigger(
       const std::vector<ArtifactPtr>& inputs,
       const std::map<std::string, ParameterValue>& parameters,
-      IObservationContext& observation_context, bool vbi_during_export);
+      IObservationContext* observation_context, bool vbi_during_export,
+      const ExportPass& pass);
+
+  // contrast_ and brightness_ as a correction of the decoded picture.
+  chroma_sink::PictureCorrection picture_correction() const;
 
   // Whether an export decides per frame between weaving and deinterlacing
   // (an FFmpeg export with apply_deinterlace and deinterlace_mode

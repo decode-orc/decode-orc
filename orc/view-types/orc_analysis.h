@@ -52,6 +52,16 @@ inline bool isTriggerResultViewer(const AnalysisToolInfo& tool) {
 }
 
 /**
+ * @brief True when a tool is a button in its stage's parameter window
+ *
+ * Picture Calibration fills in values of that window, so the window is the one
+ * place orc-gui offers it: the Stage Tools menu leaves it out.
+ */
+inline bool isParameterWindowTool(const AnalysisToolInfo& tool) {
+  return tool.id == "picture_calibration";
+}
+
+/**
  * @brief Statistic value that can be displayed
  */
 using StatisticValue = std::variant<bool, int, long long, double, std::string>;

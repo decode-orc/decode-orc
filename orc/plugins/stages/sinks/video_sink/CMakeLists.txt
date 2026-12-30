@@ -3,6 +3,7 @@ set(CHROMA_DECODER_SHARED_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/../common/raw_output_backend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../common/ffmpeg_output_backend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../common/video_sink_stage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../common/picture_calibration_tool.cpp
 )
 
 orc_add_stage_plugin(

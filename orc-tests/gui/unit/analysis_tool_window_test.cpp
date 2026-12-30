@@ -19,6 +19,7 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
@@ -408,6 +409,38 @@ TEST_F(AnalysisToolWindowTest, ASubclassBuildsItsOwnControls) {
   ASSERT_EQ(session_->runs.size(), 1u);
   EXPECT_EQ(session_->runs[0], (ToolParameterMap{{"own", "yes"}}));
   EXPECT_EQ(window.built, 1) << "built once";
+}
+
+TEST_F(AnalysisToolWindowTest, HiddenOptionsAreNeitherShownNorChanged) {
+  // The node's refresh tool, set from the CLI with parameters of its own.
+  session_->refresh.available = true;
+  session_->refresh.this_tool = true;
+  session_->refresh.parameters = {{"mode", "thorough"}};
+  orc::view::AnalysisToolWindow window(session_);
+  window.hideOptions();
+  window.show();
+
+  for (auto* group : window.findChildren<QGroupBox*>()) {
+    EXPECT_EQ(group->isVisible(), group->title() != "Parameters")
+        << group->title().toStdString();
+  }
+  EXPECT_EQ(window.refreshCheck(), nullptr);
+  EXPECT_TRUE(window.findChildren<QCheckBox*>().empty());
+  EXPECT_EQ(window.findChild<QComboBox*>(), nullptr);
+
+  // It runs with the defaults, whatever the refresh tool's parameters are.
+  button(window, "Run Analysis")->click();
+  ASSERT_EQ(session_->runs.size(), 1u);
+  EXPECT_TRUE(session_->runs[0].empty());
+
+  // Applying leaves the refresh tool as it is.
+  session_->finish(ToolAnalysisReport::Status::Success, "bars",
+                   {{"contrast", "1.05"}});
+  button(window, "Apply to Stage")->click();
+  ASSERT_EQ(session_->applies.size(), 1u);
+  session_->applies[0](FakeSession::ok());
+  EXPECT_TRUE(session_->refresh_writes.empty());
+  EXPECT_FALSE(window.isVisible());
 }
 
 class FrameMapRangeWindowTest : public ::testing::Test {

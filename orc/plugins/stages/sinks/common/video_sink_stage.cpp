@@ -22,6 +22,7 @@
 
 #include "../../common/config-tools/stage_config_wire.h"
 #include "bt601_export_grid.h"
+#include "calibration_scan_backend.h"
 #include "carrier_plane_copy.h"
 #include "decoder_schedule.h"
 #include "decoders/comb.h"
@@ -34,6 +35,7 @@
 #include "decoders/palcolour.h"
 #include "decoders/paldecoder.h"
 #include "decoders/palstilldecoder.h"
+#include "decoders/picture_calibration.h"
 #include "decoders/secamdecoder.h"
 #include "decoders/sourcefield.h"
 #include "decoders/vectorscope_extract.h"
@@ -41,6 +43,7 @@
 #include "frame_claim_window.h"
 #include "mame_export_grid.h"
 #include "pal_output_raster.h"
+#include "picture_calibration_tool.h"
 #include "vbi_observation_digest.h"
 #include "video_parameter_safety.h"
 #include "weave_decision.h"
@@ -388,6 +391,12 @@ int32_t noise_filter_thread_count(int32_t workers) {
 // alone (NoiseReducer::Settings::spatial off).
 constexpr const char kNoiseReductionFull[] = "full";
 constexpr const char kNoiseReductionStillOnly[] = "still_only";
+
+// The luma correction's limits: contrast as a gain, brightness in percent of
+// the black-to-white excursion.
+constexpr double kMinContrast = 0.25;
+constexpr double kMaxContrast = 4.0;
+constexpr double kMaxBrightness = 50.0;
 
 // Noise reducer settings for one export. The active rectangle follows
 // the decoders' own active_area_cropping_applied convention: a cropped
@@ -1026,6 +1035,23 @@ std::vector<ParameterDescriptor> VideoSinkStage::get_parameter_descriptors(
            ffmpeg_formats,
            false,
            ParameterDependency{"output_mode", {"ffmpeg"}}}},
+      ParameterDescriptor{
+          "contrast",
+          "Contrast",
+          "Luma gain about black: 1.0 leaves the picture as decoded, above "
+          "1 stretches it towards white. The Picture Calibration tool sets "
+          "it, with Brightness, from the colour bars on the disc. Range: "
+          "0.25-4.0",
+          ParameterType::DOUBLE,
+          {kMinContrast, kMaxContrast, 1.0, {}, false, std::nullopt}},
+      ParameterDescriptor{
+          "brightness",
+          "Brightness",
+          "Luma offset, in percent of the black-to-white range, added after "
+          "Contrast: negative darkens the picture. The Picture Calibration "
+          "tool sets it from the colour bars on the disc. Range: -50 to 50",
+          ParameterType::DOUBLE,
+          {-kMaxBrightness, kMaxBrightness, 0.0, {}, false, std::nullopt}},
       ParameterDescriptor{"chroma_gain",
                           "Chroma Gain",
                           "Gain factor applied to chroma components (color "
@@ -1625,6 +1651,8 @@ std::map<std::string, ParameterValue> VideoSinkStage::get_parameters() const {
   params["ffv1_slices"] = ffv1_slices_;
   params["embed_disc_metadata"] = embed_disc_metadata_;
   params["disc_metadata_detail"] = disc_metadata_detail_;
+  params["contrast"] = contrast_;
+  params["brightness"] = brightness_;
   return params;
 }
 
@@ -1692,7 +1720,11 @@ bool VideoSinkStage::set_parameters(
     // the descriptors above.
     if (!numeric_parameter_in_range(params, "noise_reduction", 0.0, 12.0) ||
         !numeric_parameter_in_range(params, "noise_reduction_motion", 0.5,
-                                    4.0)) {
+                                    4.0) ||
+        !numeric_parameter_in_range(params, "contrast", kMinContrast,
+                                    kMaxContrast) ||
+        !numeric_parameter_in_range(params, "brightness", -kMaxBrightness,
+                                    kMaxBrightness)) {
       return false;
     }
     it = params.find("deinterlace_mode");
@@ -2062,6 +2094,13 @@ bool VideoSinkStage::set_parameters(
         disc_metadata_detail_ =
             (std::get<std::string>(value) == "full") ? "full" : "map";
       }
+    } else if (key == "contrast") {
+      // Applied after the decoder, so the cached preview decoder stays valid.
+      const auto new_val = as_double(value);
+      if (new_val && std::isfinite(*new_val)) contrast_ = *new_val;
+    } else if (key == "brightness") {
+      const auto new_val = as_double(value);
+      if (new_val && std::isfinite(*new_val)) brightness_ = *new_val;
     }
   }
 
@@ -2278,14 +2317,136 @@ bool VideoSinkStage::trigger(
     }
   }
 
-  return run_export_trigger(inputs, parameters, observation_context,
-                            vbi_during_export);
+  return run_export_trigger(inputs, parameters, &observation_context,
+                            vbi_during_export, ExportPass{});
+}
+
+chroma_sink::PictureCorrection VideoSinkStage::picture_correction() const {
+  chroma_sink::PictureCorrection correction;
+  correction.contrast = contrast_;
+  correction.brightness = brightness_ / 100.0;
+  return correction;
+}
+
+std::vector<ParameterDescriptor> VideoSinkStage::analysis_tool_parameters(
+    const std::string&) const {
+  return {};  // Picture Calibration has nothing to choose
+}
+
+StageAnalysisReport VideoSinkStage::run_analysis_tool(
+    const std::string& tool_id, const std::map<std::string, ParameterValue>&,
+    IToolJobContext& context) {
+  namespace tool = picture_calibration_tool;
+  StageAnalysisReport report;
+  const auto fail = [&report](const std::string& why) {
+    report.status = StageAnalysisReport::Status::Failed;
+    report.summary = why;
+    return report;
+  };
+  if (tool_id != tool::kToolId) {
+    return fail("Video Sink has no tool '" + tool_id + "'");
+  }
+  if (context.inputs().empty()) {
+    return fail("Connect a source to the Video Sink node first.");
+  }
+  const auto vfr = std::dynamic_pointer_cast<const VideoFrameRepresentation>(
+      context.inputs().front());
+  if (!vfr || vfr->frame_range().empty()) {
+    return fail("The input produces no video.");
+  }
+  const auto video_params = vfr->get_video_parameters();
+  if (!video_params || video_params->white_level <= video_params->black_level) {
+    return fail("The input has no black and white levels to calibrate by.");
+  }
+  if (decoder_type_ == "mono") {
+    return fail(
+        "The mono decoder gives no colour to measure; choose a colour "
+        "decoder.");
+  }
+
+  // The tool reads its inputs from one thread (IToolJobContext::inputs()):
+  // the search reads each frame on this one, and decodes the frames whose
+  // fields pass its pre-screen here too. A decode hears of a cancel through
+  // the export's progress reports; the search reports the progress.
+  struct RestoreProgress {
+    TriggerProgressCallback& slot;
+    TriggerProgressCallback saved;
+    ~RestoreProgress() { slot = saved; }
+  } restore_progress{progress_callback_, progress_callback_};
+  progress_callback_ = [&context, this](size_t, size_t, const std::string&) {
+    if (context.is_cancelled()) cancel_requested_.store(true);
+  };
+  const auto decode = [&](FrameID first, FrameID last,
+                          std::vector<chroma_sink::PatternMeasurement>* found,
+                          bool corrected) {
+    ExportPass pass;
+    pass.measurements = found;
+    pass.frames = std::make_pair(first, last);
+    pass.apply_correction = corrected;
+    pass.max_threads = 1;
+    return run_export_trigger(context.inputs(), get_parameters(), nullptr,
+                              false, pass);
+  };
+  const auto cancelled = [&report]() {
+    report.status = StageAnalysisReport::Status::Cancelled;
+    return report;
+  };
+  const auto failed_run = [&]() {
+    if (context.is_cancelled() || cancel_requested_.load()) return cancelled();
+    return fail("Decoding the frames failed: " + trigger_status_);
+  };
+
+  tool::DecodeSettings settings;
+  settings.system = video_params->system;
+  settings.blanking_level = static_cast<double>(video_params->blanking_level);
+  settings.levels = {static_cast<double>(video_params->black_level),
+                     static_cast<double>(video_params->white_level)};
+  settings.chroma_gain = chroma_gain_;
+  settings.chroma_phase = chroma_phase_;
+
+  // The picture as decoded, without contrast and brightness: the luma
+  // correction proposed is absolute, the chroma one relative to the chroma
+  // settings decoded with.
+  constexpr double kSearchProgress = 0.95;
+  const tool::Scan scan = tool::search(
+      *vfr,
+      [&decode](FrameID first, FrameID last,
+                std::vector<chroma_sink::PatternMeasurement>* found) {
+        return decode(first, last, found, false);
+      },
+      context, kSearchProgress);
+  if (scan.end == tool::SearchEnd::kCancelled) return cancelled();
+  if (scan.end == tool::SearchEnd::kDecodeFailed) return failed_run();
+  const tool::Choice choice = tool::choose_bars(scan);
+  if (!choice.measured().calibrated) {
+    return tool::report(scan, choice, settings, std::nullopt);
+  }
+
+  // Decode the frames of the fields used again with the proposal, to check
+  // that it puts the bars right.
+  const tool::Proposal proposal = tool::propose(choice.measured(), settings);
+  contrast_ = proposal.contrast;
+  brightness_ = proposal.brightness;
+  chroma_gain_ = proposal.chroma_gain;
+  if (proposal.chroma_phase) chroma_phase_ = *proposal.chroma_phase;
+  context.report_progress(kSearchProgress,
+                          "Checking the calibration on the fields used");
+  std::vector<chroma_sink::PatternMeasurement> check_fields;
+  for (const auto& [first, last] :
+       tool::frames_to_check(choice.sets[choice.chosen])) {
+    if (!decode(first, last, &check_fields, true)) return failed_run();
+  }
+  context.report_progress(1.0, "Calibration checked");
+  return tool::report(scan, choice, settings,
+                      chroma_sink::fit_picture_calibration(check_fields));
 }
 
 bool VideoSinkStage::run_export_trigger(
     const std::vector<ArtifactPtr>& inputs,
     const std::map<std::string, ParameterValue>& parameters,
-    IObservationContext& observation_context, bool vbi_during_export) {
+    IObservationContext* observation_context, bool vbi_during_export,
+    const ExportPass& pass) {
+  const bool measuring = pass.measurements != nullptr;
   // VideoSinkStage is a video output sink and does not require or populate
   // observations. The LD sink and dedicated analysis stages handle observation
   // extraction.
@@ -2305,8 +2466,8 @@ bool VideoSinkStage::run_export_trigger(
   // Apply any parameter updates
   set_parameters(parameters);
 
-  // Validate output path is set
-  if (output_path_.empty()) {
+  // Validate output path is set (a measuring run writes no video)
+  if (!measuring && output_path_.empty()) {
     ORC_LOG_ERROR("VideoSink: No output path specified");
     trigger_status_ = "Error: No output path specified";
     trigger_in_progress_.store(false);
@@ -2361,8 +2522,8 @@ bool VideoSinkStage::run_export_trigger(
   // the margins carry the source's own blanking rather than synthetic black,
   // and nothing is cropped. Codec padding would widen the window again and
   // shift the mapping, so it does not apply.
-  const bool bt601_export =
-      (output_mode_ == "ffmpeg") && orc::is_bt601_export_format(ffmpeg_format_);
+  const bool bt601_export = !measuring && (output_mode_ == "ffmpeg") &&
+                            orc::is_bt601_export_format(ffmpeg_format_);
   if (bt601_export) {
     const auto window = orc::resolve_bt601_source_window(videoParams.system);
     ORC_LOG_INFO(
@@ -2380,8 +2541,8 @@ bool VideoSinkStage::run_export_trigger(
   // white flag and the Philips codes from the rows above the picture (see
   // mame_export_grid.h). The source's picture start is kept so the noise
   // reduction leaves those rows alone.
-  const bool mame_export =
-      (output_mode_ == "ffmpeg") && orc::is_mame_export_format(ffmpeg_format_);
+  const bool mame_export = !measuring && (output_mode_ == "ffmpeg") &&
+                           orc::is_mame_export_format(ffmpeg_format_);
   int32_t noise_reduction_first_line = 0;
   if (mame_export) {
     const auto window = orc::resolve_bt601_source_window(videoParams.system);
@@ -2403,7 +2564,8 @@ bool VideoSinkStage::run_export_trigger(
 
   {
     OutputWriter::Configuration writerConfig;
-    writerConfig.paddingAmount = fixed_grid_export ? 1 : output_padding_;
+    writerConfig.paddingAmount =
+        (fixed_grid_export || measuring) ? 1 : output_padding_;
     if (fixed_grid_export && output_padding_ > 1) {
       ORC_LOG_DEBUG(
           "VideoSink: Output padding ({}) ignored for the fixed-grid export",
@@ -2554,6 +2716,22 @@ bool VideoSinkStage::run_export_trigger(
   orc::FrameIDRange frame_range = vfr->frame_range();
   size_t total_source_frames = vfr->frame_count();
 
+  // A measuring run decodes only the frames it was given.
+  if (measuring && pass.frames) {
+    const orc::FrameID first = std::max(pass.frames->first, frame_range.first);
+    const orc::FrameID last = std::min(pass.frames->second, frame_range.last);
+    if (first > last) {
+      trigger_status_ = "Error: frames " + std::to_string(pass.frames->first) +
+                        "-" + std::to_string(pass.frames->second) +
+                        " are outside the input";
+      ORC_LOG_ERROR("VideoSink: {}", trigger_status_);
+      trigger_in_progress_.store(false);
+      return false;
+    }
+    frame_range.first = first;
+    frame_range.last = last;
+  }
+
   // Convert inclusive [first, last] to exclusive end [start, end).
   size_t start_frame = frame_range.first;
   size_t end_frame = frame_range.last + 1;  // exclusive
@@ -2654,8 +2832,18 @@ bool VideoSinkStage::run_export_trigger(
   ORC_LOG_DEBUG("VideoSink: Will output {} frames from frame range {}-{}",
                 numOutputFrames, frame_range.first, frame_range.last);
 
-  // Initialize output backend BEFORE decoding to enable streaming writes
-  auto backend = OutputBackendFactory::create(output_format_);
+  // Initialize output backend BEFORE decoding to enable streaming writes. A
+  // measuring run hands the frames to a colour bar scan instead.
+  std::unique_ptr<OutputBackend> backend;
+  CalibrationScanBackend* scan_backend = nullptr;
+  if (measuring) {
+    auto scan = std::make_unique<CalibrationScanBackend>(
+        static_cast<int64_t>(start_frame));
+    scan_backend = scan.get();
+    backend = std::move(scan);
+  } else {
+    backend = OutputBackendFactory::create(output_format_);
+  }
   if (!backend) {
     ORC_LOG_ERROR("VideoSink: Unknown or unsupported output format: {}",
                   output_format_);
@@ -2701,7 +2889,8 @@ bool VideoSinkStage::run_export_trigger(
   // nothing beside the decode.
   std::unique_ptr<IObserverHandle> vbi_observer;
   std::mutex vbi_observer_mutex;
-  if (vbi_during_export && (embed_chapter_metadata_ || embed_disc_metadata_)) {
+  if (vbi_during_export && observation_context != nullptr &&
+      (embed_chapter_metadata_ || embed_disc_metadata_)) {
     IObservationService* obs_service = orc::plugin::get_observation_service();
     vbi_observer =
         obs_service ? obs_service->create_observer("biphase") : nullptr;
@@ -2752,7 +2941,7 @@ bool VideoSinkStage::run_export_trigger(
 
   if (!backend->initialize(backendConfig)) {
     ORC_LOG_ERROR("VideoSink: Failed to initialize {} output backend",
-                  output_format_);
+                  measuring ? backend->getFormatInfo() : output_format_);
     trigger_status_ =
         "Error: Failed to initialize " + output_format_ + " output";
     // Surface user-actionable backend detail (e.g. an invalid video filter
@@ -2771,7 +2960,7 @@ bool VideoSinkStage::run_export_trigger(
   // Noise reduction runs on the ordered output inside the drain
   // loop below (one filter for the whole export), not in the workers.
   ExportNoiseReduction noise_reduction(
-      noise_reduction_, noise_reduction_motion_,
+      measuring ? 0.0 : noise_reduction_, noise_reduction_motion_,
       noise_reduction_mode_ != kNoiseReductionStillOnly,
       noise_filter_thread_count(resolve_thread_count(threads_)), videoParams,
       vfr.get(), static_cast<orc::FrameID>(start_frame),
@@ -2779,7 +2968,35 @@ bool VideoSinkStage::run_export_trigger(
 
   // Each worker decides whether its frame is woven, on the decoded frame
   // before any noise reduction.
-  const bool weave_decisions = weaves_motion_only();
+  const bool weave_decisions = !measuring && weaves_motion_only();
+
+  // The picture contrast_ and brightness_ apply to: the whole decoded frame,
+  // less the rows above the picture a MAME export keeps for chdman.
+  const chroma_sink::PictureLevels picture_levels{
+      static_cast<double>(videoParams.black_level),
+      static_cast<double>(videoParams.white_level)};
+  chroma_sink::ActivePicture correction_area;
+  correction_area.width =
+      videoParams.active_video_end - videoParams.active_video_start;
+  correction_area.height = videoParams.last_active_frame_line -
+                           videoParams.first_active_frame_line -
+                           noise_reduction_first_line;
+  correction_area.first_row = noise_reduction_first_line;
+  correction_area.first_frame_line =
+      videoParams.first_active_frame_line + noise_reduction_first_line;
+  std::optional<chroma_sink::PictureCorrection> correction;
+  if (pass.apply_correction && !picture_correction().is_identity()) {
+    if (picture_levels.white <= picture_levels.black) {
+      trigger_status_ =
+          "Error: The source has no black and white levels for contrast and "
+          "brightness";
+      ORC_LOG_ERROR("VideoSink: {}", trigger_status_);
+      backend->finalize();
+      trigger_in_progress_.store(false);
+      return false;
+    }
+    correction = picture_correction();
+  }
 
   // Use vector of optional frames to track which have been written
   // This allows out-of-order completion while maintaining sequential writes
@@ -2789,6 +3006,7 @@ bool VideoSinkStage::run_export_trigger(
   // Determine number of threads to use; don't use more threads than frames
   int32_t numThreads = std::min(
       fit_workers_to_caches(resolve_thread_count(threads_), *vfr), numFrames);
+  if (pass.max_threads > 0) numThreads = std::min(numThreads, pass.max_threads);
 
   ORC_LOG_DEBUG("VideoSink: Processing {} frames using {} worker threads",
                 numFrames, numThreads);
@@ -2797,8 +3015,12 @@ bool VideoSinkStage::run_export_trigger(
   auto decode_start_time = std::chrono::high_resolution_clock::now();
 
   // Report initial progress
+  const std::string progress_label =
+      measuring ? "Scanning for colour bars: " : "Decoding frames: ";
   if (progress_callback_) {
-    progress_callback_(0, numFrames, "Starting decoding...");
+    progress_callback_(
+        0, numFrames,
+        measuring ? "Scanning for colour bars..." : "Starting decoding...");
   }
 
   // Shared state for work distribution and output writing
@@ -3020,8 +3242,8 @@ bool VideoSinkStage::run_export_trigger(
       if (vbi_observer && !frameInfoList[frameStartIdx].use_blank) {
         const std::lock_guard<std::mutex> lock(vbi_observer_mutex);
         vbi_observer->process_frame(*vfr, frameInfoList[frameStartIdx].frame_id,
-                                    observation_context);
-        vbi_digest_->take_vbi(observation_context,
+                                    *observation_context);
+        vbi_digest_->take_vbi(*observation_context,
                               frameInfoList[frameStartIdx].frame_id);
       }
 
@@ -3066,6 +3288,10 @@ bool VideoSinkStage::run_export_trigger(
       frameDecoder->decodeFrames(frameFields, frameStartIndex, frameEndIndex,
                                  singleOutput);
       if (outputRaster) outputRaster->apply(singleOutput[0]);
+      if (correction) {
+        chroma_sink::apply_picture_correction(singleOutput[0], correction_area,
+                                              picture_levels, *correction);
+      }
       if (weave_decisions) {
         decide_weave(singleOutput[0], vfr.get(),
                      static_cast<orc::FrameID>(actualFrameNum), videoParams);
@@ -3103,10 +3329,10 @@ bool VideoSinkStage::run_export_trigger(
       // Update progress
       int32_t completed = completedFrames.fetch_add(1) + 1;
       if (progress_callback_ &&
-          (completed % 10 == 0 || completed == numFrames)) {
+          (measuring || completed % 10 == 0 || completed == numFrames)) {
         progress_callback_(completed, numFrames,
-                           "Decoding frames: " + std::to_string(completed) +
-                               "/" + std::to_string(numFrames));
+                           progress_label + std::to_string(completed) + "/" +
+                               std::to_string(numFrames));
       }
     }
   };
@@ -3149,6 +3375,12 @@ bool VideoSinkStage::run_export_trigger(
 
   noise_reduction.log_summary();
 
+  if (measuring) {
+    const auto& found = scan_backend->scan()->measurements();
+    pass.measurements->insert(pass.measurements->end(), found.begin(),
+                              found.end());
+  }
+
   // Calculate performance metrics
   auto decode_end_time = std::chrono::high_resolution_clock::now();
   auto decode_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3158,14 +3390,18 @@ bool VideoSinkStage::run_export_trigger(
   int32_t total_fields = numFrames * 2;
   [[maybe_unused]] double fields_per_second = total_fields / decode_seconds;
 
-  ORC_LOG_INFO("VideoSink: Successfully wrote {} frames to: {}", numFrames,
-               output_path_);
+  if (measuring) {
+    ORC_LOG_DEBUG("VideoSink: Scanned {} frames for colour bars", numFrames);
+  } else {
+    ORC_LOG_INFO("VideoSink: Successfully wrote {} frames to: {}", numFrames,
+                 output_path_);
+  }
   ORC_LOG_DEBUG(
       "VideoSink: Performance - {:.2f} seconds, {:.2f} fps, {:.2f} fields/sec",
       decode_seconds, fps, fields_per_second);
 
-  trigger_status_ = "Decode complete: " + std::to_string(numFrames) +
-                    " frames (" +
+  trigger_status_ = (measuring ? "Scan complete: " : "Decode complete: ") +
+                    std::to_string(numFrames) + " frames (" +
                     std::to_string(static_cast<int>(fps * 10) / 10.0) + " fps)";
   trigger_in_progress_.store(false);
 
@@ -3532,6 +3768,10 @@ std::optional<ColourFrameCarrier> VideoSinkStage::get_colour_preview_carrier(
   // state below are shared by every caller.
   std::lock_guard<std::mutex> preview_lock(preview_mutex_);
 
+  // contrast_ and brightness_, applied after the decode as the export
+  // applies them.
+  const chroma_sink::PictureCorrection correction = picture_correction();
+
   // Build (or reuse) the preview decoder before gathering fields so the
   // look-around comes from the decoder itself, matching the render path
   // instead of duplicating per-type values here. The cache keeps one decoder
@@ -3616,9 +3856,13 @@ std::optional<ColourFrameCarrier> VideoSinkStage::get_colour_preview_carrier(
     const bool same_output =
         nr_state.denoiser &&
         same_noise_reducer_output(nr_state.denoiser->settings(), settings);
-    if (decoder_rebuilt || !same_source || !same_output) {
+    // The kept frame and the filter's history carry the correction they
+    // were made with, so a new correction starts the filter afresh.
+    if (decoder_rebuilt || !same_source || !same_output ||
+        nr_state.correction != correction) {
       nr_state.denoiser = std::make_unique<NoiseReducer>(settings);
       nr_state.source = local_input;
+      nr_state.correction = correction;
       nr_state.has_frame = false;
     }
   } else if (nr_state.denoiser) {
@@ -3765,6 +4009,26 @@ std::optional<ColourFrameCarrier> VideoSinkStage::get_colour_preview_carrier(
   if (previewRaster) {
     for (auto& frame : outputFrames) previewRaster->apply(frame);
   }
+  if (!correction.is_identity()) {
+    // The preview decodes whole frames, so the picture sits at its place in
+    // the frame.
+    chroma_sink::ActivePicture area;
+    area.width =
+        safeVideoParams.active_video_end - safeVideoParams.active_video_start;
+    area.height = safeVideoParams.last_active_frame_line -
+                  safeVideoParams.first_active_frame_line;
+    area.first_row = safeVideoParams.first_active_frame_line;
+    area.first_column = safeVideoParams.active_video_start;
+    area.first_frame_line = safeVideoParams.first_active_frame_line;
+    const chroma_sink::PictureLevels levels{
+        static_cast<double>(safeVideoParams.black_level),
+        static_cast<double>(safeVideoParams.white_level)};
+    if (levels.white > levels.black) {
+      for (auto& frame : outputFrames) {
+        chroma_sink::apply_picture_correction(frame, area, levels, correction);
+      }
+    }
+  }
 
   if (!nr_enabled) {
     return make_colour_preview_carrier(outputFrames.front(), videoParams, index,
@@ -3871,7 +4135,13 @@ std::vector<StageToolDescriptor> VideoSinkStage::get_stage_tools() const {
   return {StageToolDescriptor{"ffmpeg_preset_config", "FFmpeg Preset Config",
                               "Open FFmpeg preset helper dialog",
                               StageToolKind::ConfigDialog, false,
-                              config_wire::kFfmpegPresetContractId}};
+                              config_wire::kFfmpegPresetContractId},
+          StageToolDescriptor{
+              picture_calibration_tool::kToolId, "Picture Calibration",
+              "Set contrast, brightness, saturation and hue from the colour "
+              "bars on the disc",
+              StageToolKind::Analysis, false,
+              config_wire::kPictureCalibrationContractId}};
 }
 
 StageToolReply VideoSinkStage::handle_tool_request(

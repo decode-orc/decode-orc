@@ -22,6 +22,7 @@ set(DECODER_SOURCES
     framecanvas.cpp
     outputwriter.cpp
     vectorscope_extract.cpp
+    picture_calibration.cpp
 )
 
 # Create static library

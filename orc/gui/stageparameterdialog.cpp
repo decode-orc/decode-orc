@@ -285,6 +285,21 @@ bool StageParameterDialog::refresh_values(
   return true;
 }
 
+void StageParameterDialog::add_tool_button(const orc::AnalysisToolInfo& tool) {
+  tool_button_ = new QPushButton(QString::fromStdString(tool.name) + "...");
+  tool_button_->setObjectName("stage_tool_button");
+  tool_button_->setToolTip(
+      QString("%1\n\nEdits made here are applied to the stage first.")
+          .arg(QString::fromStdString(tool.description)));
+  connect(tool_button_, &QPushButton::clicked, this,
+          &StageParameterDialog::request_tool);
+
+  // Outside the scroll area, so it stays in view however long the form is.
+  auto* main_layout = qobject_cast<QVBoxLayout*>(layout());
+  main_layout->insertWidget(main_layout->indexOf(button_row_), tool_button_, 0,
+                            Qt::AlignLeft);
+}
+
 void StageParameterDialog::refresh_context(
     const orc::gui::StageParameterContext& context) {
   // Edits in progress survive a context refresh: the graph changing under the
@@ -434,8 +449,12 @@ void StageParameterDialog::apply_opening_size() {
   // The button row sits outside the scroll area and is always fully shown, so
   // its full height comes off the content's. Asking the row itself keeps this
   // right whatever it holds.
-  const int chrome = margins.top() + margins.bottom() + layout()->spacing() +
-                     button_row_->sizeHint().height();
+  int chrome = margins.top() + margins.bottom() + layout()->spacing() +
+               button_row_->sizeHint().height();
+  // The tool's button, when the stage has one, sits outside it too.
+  if (tool_button_) {
+    chrome += layout()->spacing() + tool_button_->sizeHint().height();
+  }
 
   int height = content_height + chrome;
   if (height > max_height) {
@@ -1320,6 +1339,17 @@ void StageParameterDialog::on_validate_and_update() {
     last_applied_values_ = get_values();
     emit update_requested();
   }
+}
+
+void StageParameterDialog::request_tool() {
+  // A tool works from the values the node stores, so edits go there first.
+  if (has_unapplied_edits()) {
+    on_validate_and_update();
+    if (has_unapplied_edits()) {
+      return;  // Refused, and the user has been told why.
+    }
+  }
+  emit tool_requested();
 }
 
 bool StageParameterDialog::is_live_update_enabled() const {
